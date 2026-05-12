@@ -1,0 +1,7 @@
+.{
+    .name = .kbd,
+    .version = "0.0.1",
+    .minimum_zig_version = "0.17.0-dev.56+a8226cd53",
+    .paths = .{""},
+    .fingerprint = 0xa6d751b7de6f8c54,
+}
