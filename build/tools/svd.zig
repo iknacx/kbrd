@@ -1,6 +1,8 @@
 const std = @import("std");
 const Element = @import("xml.zig").Element;
 
+pub const Target = enum { RP2040, nrf54l15_application, nrf54l15_flpr };
+
 fn writeSanitized(w: *std.Io.Writer, str: []const u8) !void {
     const keywords = enum { @"align", @"test", @"error", @"break", @"resume" };
 
@@ -45,7 +47,7 @@ const Peripheral = struct {
     inherit: ?[]const u8 = null,
     children: []const Child = &.{},
 
-    pub fn parse(allocator: std.mem.Allocator, root: *Element, node: *Element) !Peripheral {
+    pub fn parse(allocator: std.mem.Allocator, root: *Element, node: *Element, target: Target) !Peripheral {
         const name = blk: {
             const name = try node.findText("name");
             break :blk std.mem.cutPrefix(u8, name, "GLOBAL_") orelse name;
@@ -70,18 +72,25 @@ const Peripheral = struct {
         var arr: std.ArrayList(Child) = .empty;
         errdefer arr.deinit(allocator);
 
+        const supports_atomics = blk: {
+            if (target != .RP2040) break :blk false;
+
+            const upper = base >> 24;
+            break :blk upper == 0x40 or upper == 0x50;
+        };
+
         if (node.find("registers")) |registers| {
             var c_it = registers.findAll("cluster");
             while (c_it.next()) |c_node| {
                 try arr.append(allocator, .{
-                    .cluster = try Cluster.parse(allocator, c_node, name, reset, access),
+                    .cluster = try Cluster.parse(allocator, c_node, name, reset, access, supports_atomics),
                 });
             }
 
             var r_it = registers.findAll("register");
             while (r_it.next()) |r_node| {
                 try arr.append(allocator, .{
-                    .register = try Register.parse(allocator, r_node, name, reset, access),
+                    .register = try Register.parse(allocator, r_node, name, reset, access, supports_atomics),
                 });
             }
         }
@@ -146,7 +155,7 @@ const Cluster = struct {
     stride: usize = 0,
     children: []const Child = &.{},
 
-    pub fn parse(allocator: std.mem.Allocator, node: *Element, p_chain: []const u8, p_reset: u32, p_access: []const u8) !Cluster {
+    pub fn parse(allocator: std.mem.Allocator, node: *Element, p_chain: []const u8, p_reset: u32, p_access: []const u8, supports_atomics: bool) !Cluster {
         var name = try node.findText("name");
         if (std.mem.endsWith(u8, name, "[%s]")) {
             name = name[0 .. name.len - 4];
@@ -169,14 +178,14 @@ const Cluster = struct {
         var c_it = node.findAll("cluster");
         while (c_it.next()) |c_node| {
             try arr.append(allocator, .{
-                .cluster = try Cluster.parse(allocator, c_node, chain, reset, access),
+                .cluster = try Cluster.parse(allocator, c_node, chain, reset, access, supports_atomics),
             });
         }
 
         var r_it = node.findAll("register");
         while (r_it.next()) |r_node| {
             try arr.append(allocator, .{
-                .register = try Register.parse(allocator, r_node, chain, reset, access),
+                .register = try Register.parse(allocator, r_node, chain, reset, access, supports_atomics),
             });
         }
 
@@ -253,8 +262,9 @@ const Register = struct {
     length: usize = 1,
     stride: usize = 0,
     fields: []const Field = &.{},
+    supports_atomics: bool,
 
-    pub fn parse(allocator: std.mem.Allocator, node: *Element, p_chain: []const u8, p_reset: u32, p_access: []const u8) !Register {
+    pub fn parse(allocator: std.mem.Allocator, node: *Element, p_chain: []const u8, p_reset: u32, p_access: []const u8, supports_atomics: bool) !Register {
         var name = try node.findText("name");
         if (std.mem.endsWith(u8, name, "[%s]")) {
             name = name[0 .. name.len - 4];
@@ -298,6 +308,7 @@ const Register = struct {
             .length = length,
             .stride = stride,
             .fields = fields,
+            .supports_atomics = supports_atomics,
         };
     }
 
@@ -361,7 +372,7 @@ const Register = struct {
                 }
 
                 current_bit = field.offset + field.width;
-                try field.declareWritable(w, level + 2);
+                try field.declareWritable(w, level + 2, false);
             }
 
             if (current_bit < 32) {
@@ -374,6 +385,35 @@ const Register = struct {
             }
             try w.splatBytesAll("    ", level + 1);
             try w.writeAll("};\n\n");
+
+            if (self.supports_atomics) {
+                try w.splatBytesAll("    ", level + 1);
+                try w.writeAll("pub const AW = packed struct(u32) {\n");
+
+                current_bit = 0;
+                for (self.fields) |field| {
+                    if (!field.isWritable()) continue;
+
+                    if (field.offset > current_bit) {
+                        const gap = field.offset - current_bit;
+
+                        try w.splatBytesAll("    ", level + 2);
+                        try w.print("__{d}: u{d} = 0,\n", .{ current_bit, gap });
+                    }
+
+                    current_bit = field.offset + field.width;
+                    try field.declareWritable(w, level + 2, true);
+                }
+
+                if (current_bit < 32) {
+                    const gap = 32 - current_bit;
+
+                    try w.splatBytesAll("    ", level + 2);
+                    try w.print("__{d}: u{d} = 0,\n", .{ current_bit, gap });
+                }
+                try w.splatBytesAll("    ", level + 1);
+                try w.writeAll("};\n\n");
+            }
         }
 
         try w.splatBytesAll("    ", level + 1);
@@ -404,6 +444,33 @@ const Register = struct {
             try w.writeAll("const val = self.raw;\n");
             try w.splatBytesAll("    ", level + 2);
             try w.writeAll("return .{ @bitCast(val), @bitCast(val) };\n");
+            try w.splatBytesAll("    ", level + 1);
+            try w.writeAll("}\n");
+        }
+
+        if (has_writable and self.supports_atomics) {
+            try w.splatBytesAll("    ", level + 1);
+            try w.writeAll("pub inline fn set(self: *volatile @This(), val: AW) void {\n");
+            try w.splatBytesAll("    ", level + 2);
+            try w.writeAll("const ptr: *volatile @This() = @ptrFromInt(@intFromPtr(self) + 0x2000);\n");
+            try w.splatBytesAll("    ", level + 2);
+            try w.writeAll("ptr.raw = @bitCast(val);\n");
+            try w.splatBytesAll("    ", level + 1);
+            try w.writeAll("}\n");
+            try w.splatBytesAll("    ", level + 1);
+            try w.writeAll("pub inline fn clr(self: *volatile @This(), val: AW) void {\n");
+            try w.splatBytesAll("    ", level + 2);
+            try w.writeAll("const ptr: *volatile @This() = @ptrFromInt(@intFromPtr(self) + 0x3000);\n");
+            try w.splatBytesAll("    ", level + 2);
+            try w.writeAll("ptr.raw = @bitCast(val);\n");
+            try w.splatBytesAll("    ", level + 1);
+            try w.writeAll("}\n");
+            try w.splatBytesAll("    ", level + 1);
+            try w.writeAll("pub inline fn xor(self: *volatile @This(), val: AW) void {\n");
+            try w.splatBytesAll("    ", level + 2);
+            try w.writeAll("const ptr: *volatile @This() = @ptrFromInt(@intFromPtr(self) + 0x1000);\n");
+            try w.splatBytesAll("    ", level + 2);
+            try w.writeAll("ptr.raw = @bitCast(val);\n");
             try w.splatBytesAll("    ", level + 1);
             try w.writeAll("}\n");
         }
@@ -636,7 +703,7 @@ const Field = struct {
         }
     }
 
-    fn declareWritable(self: Field, w: *std.Io.Writer, level: usize) !void {
+    fn declareWritable(self: Field, w: *std.Io.Writer, level: usize, force_zero: bool) !void {
         var buf: [256]u8 = undefined;
         const lower_name = std.ascii.lowerString(&buf, self.name);
 
@@ -654,7 +721,9 @@ const Field = struct {
         };
 
         var safe_reset = self.reset;
-        if (self.modifier) |mod| {
+        if (force_zero)
+            safe_reset = 0
+        else if (self.modifier) |mod| {
             if (std.ascii.eqlIgnoreCase(mod, "oneToClear") or
                 std.ascii.eqlIgnoreCase(mod, "oneToSet") or
                 std.ascii.eqlIgnoreCase(mod, "oneToToggle"))
@@ -722,6 +791,11 @@ pub fn main(init: std.process.Init) !void {
     const root = try Element.parse(allocator, mmap.memory);
     const device = root.find("device") orelse return error.DeviceNotFound;
 
+    const target = blk: {
+        const name = try device.findText("name");
+        break :blk std.meta.stringToEnum(Target, name) orelse return error.UnknownTarget;
+    };
+
     const file = try std.Io.Dir.cwd().createFile(init.io, out, .{});
     defer file.close(init.io);
 
@@ -734,7 +808,7 @@ pub fn main(init: std.process.Init) !void {
 
     var it = device.findAllRecursive("peripheral");
     while (it.next()) |node| {
-        const peripheral = try Peripheral.parse(allocator, device, node);
+        const peripheral = try Peripheral.parse(allocator, device, node, target);
         try peripheral.define(writer);
 
         try peripherals.append(allocator, peripheral);

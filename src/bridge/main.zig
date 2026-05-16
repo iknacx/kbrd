@@ -56,11 +56,10 @@ export const vector_table align(256) linksection(".vectors") = blk: {
 pub fn main() callconv(.c) noreturn {
     const LED_PIN = 9;
 
-    // TODO: add _set _clr _xor peripheral variants and use resets_clr
-    _, var rst = rp2040.resets.reset().snapshot();
-    rst.io_bank0 = false;
-    rst.pads_bank0 = false;
-    rp2040.resets.reset().write(rst);
+    rp2040.resets.reset().clr(.{
+        .io_bank0 = true,
+        .pads_bank0 = true,
+    });
 
     var rstdn = rp2040.resets.reset_done().read();
     while (!rstdn.io_bank0 or !rstdn.pads_bank0) {
