@@ -39,7 +39,7 @@ SECTIONS
     } > REGION_RAM
 
     .dma (NOLOAD) : ALIGN(4) {
-        *(.dma .dma.*)
+        KEEP(*(.dma .dma.*))
     } > REGION_DMA
 
     __stack_start = ORIGIN(REGION_RAM) + LENGTH(REGION_RAM);
