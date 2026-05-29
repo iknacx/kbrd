@@ -23,12 +23,13 @@ export const vector_table align(4) linksection(".vectors") = blk: {
     };
 
     vt.setInterrupt(.saadc, &saadcHandler);
+    vt.setInterrupt(.gpiote30_0, &gpiote30Handler);
 
     break :blk vt;
 };
 
 const Uart = struct {
-    const uart20 = nrf54.uarte20_s;
+    const peri = nrf54.uarte21_s;
     len: u16 = 0,
 
     pub var tx_buf: [512]u8 align(4) linksection(".dma.uart") = undefined;
@@ -46,58 +47,63 @@ const Uart = struct {
             .drive1 = .h1,
         });
 
-        uart20.psel().txd().write(.{ .port = 1, .pin = 9, .connect = .connected });
-        uart20.psel().rxd().write(.{ .port = 1, .pin = 8, .connect = .connected });
-        uart20.baudrate().write(.{ .baudrate = .baud115200 });
-        uart20.enable().write(.{ .enable = .enabled });
+        peri.psel().txd().write(.{ .port = 1, .pin = 9, .connect = .connected });
+        peri.psel().rxd().write(.{ .port = 1, .pin = 8, .connect = .connected });
+        peri.baudrate().write(.{ .baudrate = .baud115200 });
+        peri.enable().write(.{ .enable = .enabled });
     }
 
     pub fn print(self: *Uart, comptime format: []const u8, args: anytype) void {
-        self.len += @intCast((@import("std").fmt.bufPrint(&tx_buf, format, args) catch return).len);
+        const dest = tx_buf[self.len..];
+        const written = @import("std").fmt.bufPrint(dest, format, args) catch return;
+        self.len += @intCast(written.len);
     }
 
     pub fn write(_: Uart, text: []const u8) void {
-        uart20.dma().tx().ptr().write(.{ .ptr = @intFromPtr(text.ptr) });
-        uart20.dma().tx().maxcnt().write(.{ .maxcnt = @intCast(text.len) });
-        uart20.tasks_dma().tx().start().write(.{ .start = .trigger });
+        peri.dma().tx().ptr().write(.{ .ptr = @intFromPtr(text.ptr) });
+        peri.dma().tx().maxcnt().write(.{ .maxcnt = @intCast(text.len) });
+        peri.tasks_dma().tx().start().write(.{ .start = .trigger });
     }
 
     pub fn wait(_: Uart) void {
-        while (uart20.events_dma().tx().end().read().end != .generated) {}
-        uart20.events_dma().tx().end().write(.{ .end = .notgenerated });
+        while (peri.events_dma().tx().end().read().end != .generated) {}
+        peri.events_dma().tx().end().write(.{ .end = .notgenerated });
     }
 
     pub fn flush(self: *Uart) void {
         if (self.len == 0) return;
-        uart20.dma().tx().ptr().write(.{ .ptr = @intFromPtr(&tx_buf) });
-        uart20.dma().tx().maxcnt().write(.{ .maxcnt = self.len });
-        uart20.tasks_dma().tx().start().write(.{ .start = .trigger });
+        peri.dma().tx().ptr().write(.{ .ptr = @intFromPtr(&tx_buf) });
+        peri.dma().tx().maxcnt().write(.{ .maxcnt = self.len });
+        peri.tasks_dma().tx().start().write(.{ .start = .trigger });
 
         self.len = 0;
     }
 };
 
-// the generated sequence looks like this:
-// [(Step 0) * 3, (Step 1) * 3, ..., (Step 7) * 3, Dummy (0 0 0 0)]
-// Step 0 to 7 act as a 3-bit binary counter
-//
-// "Dummy" exists because pwm skips last step
-//
-// Each step is triplicated because I'm reading 3 analog multiplexers,
-// SAADC fires a "resultdone" event per sample, since "resultdone" event triggers
-// PWM's "nextstep" task, triplicating the step makes sure the mux address
-// pins stay stable while all 3 channels are sampled.
-const pwm_seq: [25 * 4]u16 align(4) = blk: {
+// TODO: revert to 8 when finally start using muxes
+const mux_len = 9;
+const mux_num = 3;
+
+// FIXME: move to dma before using rram since this will be stored in rodata
+// WA: EasyDMA actually skips last step, so I'm adding a dummy step
+//     that's the "+ 1" in the length
+export const pwm_seq: [(mux_len + 1) * 4]u16 align(4) = blk: {
     const hi = 0;
     const lo = 3;
 
-    var arr: [25 * 4]u16 = undefined;
-    for (0..25) |i| {
-        const state = if (i < 24) i / 3 else 0;
-        arr[i * 4 + 0] = if (state & 0x1 != 0) hi else lo;
-        arr[i * 4 + 1] = if (state & 0x2 != 0) hi else lo;
-        arr[i * 4 + 2] = if (state & 0x4 != 0) hi else lo;
-        arr[i * 4 + 3] = lo; // unused
+    var arr: [(mux_len + 1) * 4]u16 = undefined;
+    for (0..mux_len + 1) |i| {
+        // binary count pattern
+        // arr[i * 4 + 0] = if (i & 0x1 != 0) hi else lo;
+        // arr[i * 4 + 1] = if (i & 0x2 != 0) hi else lo;
+        // arr[i * 4 + 2] = if (i & 0x4 != 0) hi else lo;
+
+        // emulated select pattern (no mux yet)
+        const step = i % 3;
+        arr[i * 4 + 0] = if (step == 0) hi else lo;
+        arr[i * 4 + 1] = if (step == 1) hi else lo;
+        arr[i * 4 + 2] = if (step == 2) hi else lo;
+        arr[i * 4 + 3] = lo;
     }
 
     break :blk arr;
@@ -105,15 +111,21 @@ const pwm_seq: [25 * 4]u16 align(4) = blk: {
 
 var uart: Uart = .{};
 
-export var saadc_buf: [2][24]i16 align(4) linksection(".dma.saadc") = undefined;
+// cpu task flags
+var reset_acc: bool = false;
+var process_keys: bool = false;
+
+var scanned: [mux_num * mux_len]i16 = undefined;
+var scanbuf: [mux_num * mux_len]i16 align(4) linksection(".dma.saadc") = undefined;
+
 pub export fn _start() noreturn {
-    // copying data from rram to ram (for now rram and ram are the same)
+    // copy data section flash->ram
     const data_size: u32 = @intFromPtr(&__data_size);
     const data_ptr: [*]u32 = @ptrCast(&__data_start);
     const data_load_ptr: [*]const u32 = @ptrCast(&__data_load_start);
     for (0..data_size / 4) |i| data_ptr[i] = data_load_ptr[i];
 
-    // clear bss
+    // initialize bss section
     const bss_ptr: [*]u32 = @ptrCast(&__bss_start);
     const bss_size: usize = @intFromPtr(&__bss_size);
     for (0..bss_size / 4) |i| bss_ptr[i] = 0;
@@ -121,162 +133,205 @@ pub export fn _start() noreturn {
     // enable interrupts
     asm volatile ("cpsie i" ::: .{ .memory = true });
 
+    // initialize HFXO (crystal oscillator)
+    nrf54.clock_s.tasks_xostart().write(.{ .tasks_xostart = .trigger });
+    while (nrf54.clock_s.events_xostarted().read().events_xostarted != .generated) {}
+    nrf54.clock_s.events_xostarted().write(.{ .events_xostarted = .notgenerated });
+
     uart.init();
 
+    // setup on-board button to clear accumulated keys
+    // using pullup and hitolo because of how button is wired (active-low)
+    const p0 = nrf54.p0_s;
+    const gpiote = nrf54.gpiote30_s;
+    p0.pin_cnf(0).write(.{ .dir = .input, .input = .connect, .pull = .pullup, .drive0 = .s0, .drive1 = .s1 });
+    gpiote.config(0).write(.{ .mode = .event, .port = 0, .psel = 0, .polarity = .hitolo });
+
+    nrf54.Interrupt.gpiote30_0.enable();
+    gpiote.intenset0().write(.{ .in0 = .set });
+
+    // setup pwm pins
     const p1 = nrf54.p1_s;
-    p1.pin_cnf(7).write(.{ .dir = .output, .input = .disconnect });
-    p1.pin_cnf(10).write(.{ .dir = .output, .input = .disconnect });
-    p1.pin_cnf(11).write(.{ .dir = .output, .input = .disconnect });
-
     const pwm = nrf54.pwm20_s;
-    pwm.psel().out(0).write(.{ .port = 1, .pin = 7, .connect = .connected });
-    pwm.psel().out(1).write(.{ .port = 1, .pin = 10, .connect = .connected });
-    pwm.psel().out(2).write(.{ .port = 1, .pin = 11, .connect = .connected });
+    inline for (.{ 7, 10, 11 }, 0..) |pin, idx| {
+        p1.pin_cnf(pin).write(.{ .dir = .output, .input = .disconnect });
+        pwm.psel().out(idx).write(.{ .port = 1, .pin = pin, .connect = .connected });
+    }
 
+    // using minimum countertop value to minimize compare delay
     pwm.countertop().write(.{ .countertop = 3 });
+    pwm.prescaler().write(.{ .prescaler = .div_1 }); // 16MHz
     pwm.decoder().write(.{ .mode = .nextstep, .load = .individual });
 
+    // using SEQ1 because SEQ0 doesn't support auto-start short
     pwm.dma().seq(1).ptr().write(.{ .ptr = @intFromPtr(&pwm_seq) });
     pwm.dma().seq(1).maxcnt().write(.{ .maxcnt = pwm_seq.len * @sizeOf(u16) });
-
     pwm.loop().write(.{ .cnt = @enumFromInt(1) });
     pwm.shorts().write(.{ .loopsdone_dma_seq1_start = .enabled });
-
     pwm.enable().write(.{ .enable = .enabled });
-    pwm.tasks_dma().seq(1).start().write(.{ .start = .trigger });
 
     const saadc = nrf54.saadc_s;
-    saadc.resolution().write(.{ .val = .@"12bit" });
-    saadc.result().ptr().write(.{ .ptr = @intFromPtr(&saadc_buf[0]) });
-    saadc.result().maxcnt().write(.{ .maxcnt = saadc_buf[0].len * @sizeOf(u16) });
+    saadc.resolution().write(.{ .val = .@"14bit" });
+    saadc.result().ptr().write(.{ .ptr = @intFromPtr(&scanbuf) });
+    saadc.result().maxcnt().write(.{ .maxcnt = scanbuf.len * @sizeOf(i16) });
 
-    // minimum stable number is 20
-    const tacq = 20;
-
-    saadc.ch(0).pselp().write(.{ .port = 1, .pin = 4, .connect = .analoginput });
-    saadc.ch(0).pseln().write(.{ .connect = .nc });
-    saadc.ch(0).config().write(.{
-        .mode = .se,
-        .tacq = tacq, // (23 + 1) * 125ns =   3µs
-        .tconv = 0, //  (0 + 1) * 250ns = 250ns
-        .gain = .gain2_8,
-        .burst = .disabled,
-        .refsel = .internal,
-    });
-
-    saadc.ch(1).pselp().write(.{ .port = 1, .pin = 5, .connect = .analoginput });
-    saadc.ch(1).pseln().write(.{ .connect = .nc });
-    saadc.ch(1).config().write(.{
-        .mode = .se,
-        .tacq = tacq, // (23 + 1) * 125ns =   3µs
-        .tconv = 0, //  (0 + 1) * 250ns = 250ns
-        .gain = .gain2_8,
-        .burst = .disabled,
-        .refsel = .internal,
-    });
-    saadc.ch(2).pselp().write(.{ .port = 1, .pin = 6, .connect = .analoginput });
-    saadc.ch(2).pseln().write(.{ .connect = .nc });
-    saadc.ch(2).config().write(.{
-        .mode = .se,
-        .tacq = tacq, // (23 + 1) * 125ns =   3µs
-        .tconv = 0, //  (0 + 1) * 250ns = 250ns
-        .gain = .gain2_8,
-        .burst = .disabled,
-        .refsel = .internal,
-    });
+    for (0..3) |i| {
+        p1.pin_cnf(i + 4).write(.{ .dir = .input, .pull = .pulldown, .input = .disconnect });
+        saadc.ch(i).pselp().write(.{ .port = 1, .pin = @truncate(i + 4), .connect = .analoginput });
+        saadc.ch(i).pseln().write(.{ .connect = .nc });
+        saadc.ch(i).config().write(.{
+            .mode = .se,
+            .tacq = 20,
+            .tconv = 0,
+            .gain = .gain2_8,
+            .burst = .disabled,
+            .refsel = .internal,
+        });
+    }
 
     saadc.enable().write(.{ .enable = .enabled });
 
-    // mux settle delay timer (16MHz)
-    const timer20 = nrf54.timer20_s;
-    timer20.cc(0).write(.{ .cc = 4 }); // 4µs
-    timer20.prescaler().write(.{ .prescaler = 4 }); // 2⁶ = 16, 16MHz / 16 = 1µs
-    timer20.bitmode().write(.{ .bitmode = .@"32bit" });
-    timer20.shorts().write(.{ .compare0_stop = .enabled, .compare0_clear = .enabled });
+    // setup stopwatch timer
+    const stopwatch = nrf54.timer20_s;
+    stopwatch.prescaler().write(.{ .prescaler = 0 });
+    stopwatch.bitmode().write(.{ .bitmode = .@"32bit" });
 
-    // measure timer (16MHz)
-    const timer21 = nrf54.timer21_s;
-    timer21.prescaler().write(.{ .prescaler = 4 });
-    timer21.bitmode().write(.{ .bitmode = .@"32bit" });
+    // setup sample counter
+    const counter = nrf54.timer21_s;
+    counter.cc(0).write(.{ .cc = mux_num });
+    counter.mode().write(.{ .mode = .counter });
+    counter.bitmode().write(.{ .bitmode = .@"08bit" });
+    counter.shorts().write(.{ .compare0_clear = .enabled });
+    counter.tasks_start().write(.{ .tasks_start = .trigger });
 
-    // cpu stopwatch (16MHz)
-    const timer22 = nrf54.timer22_s;
-    timer22.prescaler().write(.{ .prescaler = 0 });
-    timer22.bitmode().write(.{ .bitmode = .@"32bit" });
+    // FIXME: maybe use timer instead, for mux settle delay when I setup muxes
+    //        if tacq is not enough, this could solve sample trigger too
+    //
+    // this is used to be able to trigger saadc sample from
+    // two different dppi channels (ch0 and ch1)
+    // needed because the very first sample can't trigger pwm's nextstep
+    const egu = nrf54.egu20_s;
 
-    // when sample finished:
-    // * setup mux settle delay
-    // * update mux address
-    saadc.publish_resultdone().write(.{ .en = .enabled, .chidx = 0 });
-    timer20.subscribe_start().write(.{ .en = .enabled, .chidx = 0 });
-    pwm.subscribe_nextstep().write(.{ .en = .enabled, .chidx = 0 });
+    // when saadc starts or when counter reaches cc0 (egu event 0)..
+    // - start saadc sample
+    saadc.publish_started().write(.{ .en = .enabled, .chidx = 0 });
+    egu.publish_triggered(0).write(.{ .en = .enabled, .chidx = 0 });
+    saadc.subscribe_sample().write(.{ .en = .enabled, .chidx = 0 });
 
-    // start new sampling task when:
-    // * new scan is started
-    // * mux settle delay fired
-    saadc.publish_started().write(.{ .en = .enabled, .chidx = 1 });
-    timer20.publish_compare(0).write(.{ .en = .enabled, .chidx = 1 });
-    saadc.subscribe_sample().write(.{ .en = .enabled, .chidx = 1 });
+    // when counter reaches cc0 (full sample finished)..
+    // - trigger pwm next step
+    // - start new sample (egu event 0)
+    counter.publish_compare(0).write(.{ .en = .enabled, .chidx = 1 });
+    pwm.subscribe_nextstep().write(.{ .en = .enabled, .chidx = 1 });
+    egu.subscribe_trigger(0).write(.{ .en = .enabled, .chidx = 1 });
 
-    // --- Automatic scan process ---
-    // saadc.shorts().write(.{ .end_start = .enabled });
-    saadc.publish_end().write(.{ .en = .enabled, .chidx = 2 });
-    saadc.subscribe_stop().write(.{ .en = .enabled, .chidx = 2 });
-    timer21.subscribe_stop().write(.{ .en = .enabled, .chidx = 2 });
-    timer21.subscribe_capture(0).write(.{ .en = .enabled, .chidx = 2 });
-    timer22.subscribe_clear().write(.{ .en = .enabled, .chidx = 2 });
-    timer22.subscribe_start().write(.{ .en = .enabled, .chidx = 2 });
+    // if saadc finished sampling one channel
+    // - increment count
+    saadc.publish_resultdone().write(.{ .en = .enabled, .chidx = 2 });
+    counter.subscribe_count().write(.{ .en = .enabled, .chidx = 2 });
 
-    saadc.intenset().write(.{ .end = .set });
+    // after saadc ends (full key scan, scanbuf filled)
+    // - trigger interrupt to process scanned data
+    // - capture, clear and stop the stopwatch
     nrf54.Interrupt.saadc.enable();
+    saadc.intenset().write(.{ .end = .set });
+    saadc.publish_end().write(.{ .en = .enabled, .chidx = 3 });
+    stopwatch.subscribe_stop().write(.{ .en = .enabled, .chidx = 3 });
+    stopwatch.subscribe_clear().write(.{ .en = .enabled, .chidx = 3 });
+    stopwatch.subscribe_capture(0).write(.{ .en = .enabled, .chidx = 3 });
 
     const dppic20 = nrf54.dppic20_s;
-    dppic20.chen().write(.{ .ch0 = .enabled, .ch1 = .enabled, .ch2 = .enabled, .ch3 = .enabled });
+    dppic20.chenset().write(.{ .ch0 = .set, .ch1 = .set, .ch2 = .set, .ch3 = .set });
 
-    // start first scan manually
+    // start pwm sequence loop
+    pwm.tasks_dma().seq(1).start().write(.{ .start = .trigger });
+
+    // start hardware loop + stopwatch
     saadc.tasks_start().write(.{ .tasks_start = .trigger });
-    timer21.tasks_start().write(.{ .tasks_start = .trigger });
+    stopwatch.tasks_start().write(.{ .tasks_start = .trigger });
 
+    var acc: u32 = 0;
+    var count: u32 = 0;
+    var prev_keys: u32 = 0;
     while (true) {
-        asm volatile (
-            \\sev
-            \\wfe
-            ::: .{ .memory = true });
+        asm volatile ("wfe" ::: .{ .memory = true });
+
+        if (@atomicRmw(bool, &reset_acc, .Xchg, false, .acq_rel)) acc = 0;
+
+        // TODO: move to a separate function
+        if (@atomicRmw(bool, &process_keys, .Xchg, false, .acq_rel)) {
+            const took_us = stopwatch.cc(0).read().cc / 16;
+
+            // 2-dimension packed bit array (cols x rows)
+            var keys: u32 = 0;
+            inline for (scanned, 0..) |voltage, i| {
+                if (voltage > 1500) {
+                    const col = i / mux_num;
+                    const row = i % mux_num;
+
+                    // invert the column within its hardware group
+                    const mapped_col = (col / mux_num) * mux_num + ((mux_num - 1) - (col % mux_num));
+
+                    // rebuild the correct physical index
+                    const index = (mapped_col * mux_num) + row;
+
+                    keys |= (@as(u32, 1) << @truncate(index));
+                }
+            }
+
+            // force print first (pressing) and last (releasing) read
+            if (keys != prev_keys) count = 0;
+            prev_keys = keys;
+
+            // if keys were not pressed, skip
+            if (keys == 0) continue;
+
+            // accumulate keys to see any unintented presses (ghosting)
+            acc |= keys;
+
+            if (count % 1000 == 0) {
+                uart.print("\r\n[took {d: >3}µs] ", .{took_us});
+
+                for (0..mux_len) |col| {
+                    uart.print("c{d}:[", .{col});
+
+                    for (0..mux_num) |row| {
+                        const index = (col * mux_num) + row;
+
+                        const is_pressed: u1 = @intFromBool((keys & (@as(u32, 1) << @truncate(index))) != 0);
+                        uart.print("{d}{s}", .{ is_pressed, if (row < mux_num - 1) " " else "" });
+                    }
+                    uart.print("]  ", .{});
+                }
+
+                uart.print("raw: {b:0>27} acc: {b:0>27}", .{ keys, acc });
+                uart.flush();
+                uart.wait();
+            }
+
+            count +%= 1;
+        }
     }
 }
 
-var count: u32 = 0;
-var buffer_selected: u1 = 0;
 pub fn saadcHandler() callconv(.c) void {
     const saadc = nrf54.saadc_s;
-    const timer21 = nrf54.timer21_s;
-    const timer22 = nrf54.timer22_s;
     saadc.events_end().write(.{ .events_end = .notgenerated });
 
-    const scan_us = timer21.cc(0).read().cc;
-
-    buffer_selected ^= 1;
-    saadc.result().ptr().write(.{ .ptr = @intFromPtr(&saadc_buf[buffer_selected]) });
-
-    timer21.tasks_clear().write(.{ .tasks_clear = .trigger });
-    timer21.tasks_start().write(.{ .tasks_start = .trigger });
+    @memcpy(&scanned, &scanbuf);
     saadc.tasks_start().write(.{ .tasks_start = .trigger });
 
-    var keys: u32 = 0;
-    inline for (saadc_buf[buffer_selected ^ 1], 0..) |v, i| {
-        if (v > 1500) {
-            keys |= (1 << i);
-        }
-    }
+    const stopwatch = nrf54.timer20_s;
+    stopwatch.tasks_start().write(.{ .tasks_start = .trigger });
 
-    count +%= 1;
-    if (count % 1000 == 0) {
-        timer22.tasks_stop().write(.{ .tasks_stop = .trigger });
-        timer22.tasks_capture(0).write(.{ .tasks_capture = .trigger });
-        const cpu_us = timer22.cc(0).read().cc;
-        uart.print("\r\nSAADC RESULT (scan: {d}µs, cpu: {d}µs): {b}", .{ scan_us, cpu_us / 16, keys });
-        uart.flush();
-    }
+    @atomicStore(bool, &process_keys, true, .release);
+}
+
+pub fn gpiote30Handler() callconv(.c) void {
+    const gpiote = nrf54.gpiote30_s;
+    gpiote.events_in(0).write(.{ .events_in = .notgenerated });
+
+    @atomicStore(bool, &reset_acc, true, .release);
 }
 
 pub fn panic(_: []const u8, _: ?*@import("std").builtin.StackTrace, _: ?usize) noreturn {

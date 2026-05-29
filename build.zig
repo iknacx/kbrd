@@ -17,9 +17,11 @@ pub fn moduleFromSVD(b: *std.Build, generator: *std.Build.Step.Compile, target: 
 }
 
 pub fn build(b: *std.Build) void {
-    optimize, strip = switch (b.standardOptimizeOption(.{})) {
-        .ReleaseSmall => .{ .ReleaseSmall, true },
-        else => .{ .ReleaseSafe, false },
+    strip = b.option(bool, "strip", "strip binary") orelse false;
+
+    optimize = switch (b.standardOptimizeOption(.{})) {
+        .ReleaseSmall => .ReleaseSmall,
+        else => .ReleaseSafe,
     };
 
     const host = b.standardTargetOptions(.{});
