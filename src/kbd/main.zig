@@ -38,8 +38,8 @@ const Uart = struct {
 
     pub fn init(_: Uart) void {
         const p1 = nrf54.p1_s;
-        p1.pin_cnf(9).write(.{ .dir = .output, .input = .disconnect });
-        p1.pin_cnf(8).write(.{
+        p1.pin_cnf[9].write(.{ .dir = .output, .input = .disconnect });
+        p1.pin_cnf[8].write(.{
             .dir = .input,
             .pull = .pullup,
             .input = .connect,
@@ -48,10 +48,10 @@ const Uart = struct {
             .drive1 = .h1,
         });
 
-        peri.psel().txd().write(.{ .port = 1, .pin = 9, .connect = .connected });
-        peri.psel().rxd().write(.{ .port = 1, .pin = 8, .connect = .connected });
-        peri.baudrate().write(.{ .baudrate = .baud115200 });
-        peri.enable().write(.{ .enable = .enabled });
+        peri.psel.txd.write(.{ .port = 1, .pin = 9, .connect = .connected });
+        peri.psel.rxd.write(.{ .port = 1, .pin = 8, .connect = .connected });
+        peri.baudrate.write(.{ .baudrate = .baud115200 });
+        peri.enable.write(.{ .enable = .enabled });
     }
 
     pub fn print(self: *Uart, comptime format: []const u8, args: anytype) void {
@@ -61,21 +61,21 @@ const Uart = struct {
     }
 
     pub fn write(_: Uart, text: []const u8) void {
-        peri.dma().tx().ptr().write(.{ .ptr = @intFromPtr(text.ptr) });
-        peri.dma().tx().maxcnt().write(.{ .maxcnt = @intCast(text.len) });
-        peri.tasks_dma().tx().start().write(.{ .start = .trigger });
+        peri.dma.tx.ptr.write(.{ .ptr = @intFromPtr(text.ptr) });
+        peri.dma.tx.maxcnt.write(.{ .maxcnt = @intCast(text.len) });
+        peri.tasks_dma.tx.start.write(.{ .start = .trigger });
     }
 
     pub fn wait(_: Uart) void {
-        while (peri.events_dma().tx().end().read().end != .generated) {}
-        peri.events_dma().tx().end().write(.{ .end = .notgenerated });
+        while (peri.events_dma.tx.end.read().end != .generated) {}
+        peri.events_dma.tx.end.write(.{ .end = .not_generated });
     }
 
     pub fn flush(self: *Uart) void {
         if (self.len == 0) return;
-        peri.dma().tx().ptr().write(.{ .ptr = @intFromPtr(&tx_buf) });
-        peri.dma().tx().maxcnt().write(.{ .maxcnt = self.len });
-        peri.tasks_dma().tx().start().write(.{ .start = .trigger });
+        peri.dma.tx.ptr.write(.{ .ptr = @intFromPtr(&tx_buf) });
+        peri.dma.tx.maxcnt.write(.{ .maxcnt = self.len });
+        peri.tasks_dma.tx.start.write(.{ .start = .trigger });
 
         self.len = 0;
     }
@@ -134,9 +134,9 @@ pub export fn _start() noreturn {
     asm volatile ("cpsie i" ::: .{ .memory = true });
 
     // initialize HFXO (crystal oscillator)
-    nrf54.clock_s.tasks_xostart().write(.{ .tasks_xostart = .trigger });
-    while (nrf54.clock_s.events_xostarted().read().events_xostarted != .generated) {}
-    nrf54.clock_s.events_xostarted().write(.{ .events_xostarted = .notgenerated });
+    nrf54.clock_s.tasks_xostart.write(.{ .tasks_xostart = .trigger });
+    while (nrf54.clock_s.events_xostarted.read().events_xostarted != .generated) {}
+    nrf54.clock_s.events_xostarted.write(.{ .events_xostarted = .not_generated });
 
     uart.init();
 
@@ -144,39 +144,39 @@ pub export fn _start() noreturn {
     // using pullup and hitolo because of how button is wired (active-low)
     const p0 = nrf54.p0_s;
     const gpiote = nrf54.gpiote30_s;
-    p0.pin_cnf(0).write(.{ .dir = .input, .input = .connect, .pull = .pullup, .drive0 = .s0, .drive1 = .s1 });
-    gpiote.config(0).write(.{ .mode = .event, .port = 0, .psel = 0, .polarity = .hitolo });
+    p0.pin_cnf[0].write(.{ .dir = .input, .input = .connect, .pull = .pullup, .drive0 = .s0, .drive1 = .s1 });
+    gpiote.config[0].write(.{ .mode = .event, .port = 0, .psel = 0, .polarity = .hi_to_lo });
 
     nrf54.Interrupt.gpiote30_0.enable();
-    gpiote.intenset0().write(.{ .in0 = .set });
+    gpiote.intenset0.write(.{ .in0 = .set });
 
     // setup pwm pins
     const p1 = nrf54.p1_s;
     const pwm = nrf54.pwm20_s;
     inline for (.{ 7, 10, 11 }, 0..) |pin, idx| {
-        p1.pin_cnf(pin).write(.{ .dir = .output, .input = .disconnect });
-        pwm.psel().out(idx).write(.{ .port = 1, .pin = pin, .connect = .connected });
+        p1.pin_cnf[pin].write(.{ .dir = .output, .input = .disconnect });
+        pwm.psel.out[idx].write(.{ .port = 1, .pin = pin, .connect = .connected });
     }
 
     // using minimum countertop value to minimize compare delay
-    pwm.countertop().write(.{ .countertop = 3 });
-    pwm.prescaler().write(.{ .prescaler = .div_1 }); // 16MHz
-    pwm.decoder().write(.{ .mode = .nextstep, .load = .individual });
+    pwm.countertop.write(.{ .countertop = 3 });
+    pwm.prescaler.write(.{ .prescaler = .div_1 }); // 16MHz
+    pwm.decoder.write(.{ .mode = .next_step, .load = .individual });
 
-    pwm.dma().seq(0).ptr().write(.{ .ptr = @intFromPtr(&pwm_seq) });
-    pwm.dma().seq(0).maxcnt().write(.{ .maxcnt = pwm_seq.len * @sizeOf(u16) });
-    pwm.enable().write(.{ .enable = .enabled });
+    pwm.dma.seq[0].ptr.write(.{ .ptr = @intFromPtr(&pwm_seq) });
+    pwm.dma.seq[0].maxcnt.write(.{ .maxcnt = pwm_seq.len * @sizeOf(u16) });
+    pwm.enable.write(.{ .enable = .enabled });
 
     const saadc = nrf54.saadc_s;
-    saadc.resolution().write(.{ .val = .@"14bit" });
-    saadc.result().ptr().write(.{ .ptr = @intFromPtr(&scanbuf) });
-    saadc.result().maxcnt().write(.{ .maxcnt = scanbuf.len * @sizeOf(i16) });
+    saadc.resolution.write(.{ .val = .@"14bit" });
+    saadc.result.ptr.write(.{ .ptr = @intFromPtr(&scanbuf) });
+    saadc.result.maxcnt.write(.{ .maxcnt = scanbuf.len * @sizeOf(i16) });
 
     for (0..3) |i| {
-        p1.pin_cnf(i + 4).write(.{ .dir = .input, .pull = .pulldown, .input = .disconnect });
-        saadc.ch(i).pselp().write(.{ .port = 1, .pin = @truncate(i + 4), .connect = .analoginput });
-        saadc.ch(i).pseln().write(.{ .connect = .nc });
-        saadc.ch(i).config().write(.{
+        p1.pin_cnf[i + 4].write(.{ .dir = .input, .pull = .pulldown, .input = .disconnect });
+        saadc.ch[i].pselp.write(.{ .port = 1, .pin = @truncate(i + 4), .connect = .analog_input });
+        saadc.ch[i].pseln.write(.{ .connect = .nc });
+        saadc.ch[i].config.write(.{
             .mode = .se,
             .tacq = 20,
             .tconv = 0,
@@ -186,42 +186,42 @@ pub export fn _start() noreturn {
         });
     }
 
-    saadc.shorts().write(.{ .end_start = .enabled });
-    saadc.enable().write(.{ .enable = .enabled });
-    saadc.tasks_start().write(.{ .tasks_start = .trigger });
+    saadc.shorts.write(.{ .end_start = .enabled });
+    saadc.enable.write(.{ .enable = .enabled });
+    saadc.tasks_start.write(.{ .tasks_start = .trigger });
 
     const counter = nrf54.timer20_s;
-    counter.cc(0).write(.{ .cc = rows_count });
-    counter.mode().write(.{ .mode = .counter });
-    counter.bitmode().write(.{ .bitmode = .@"08bit" });
-    counter.shorts().write(.{ .compare0_clear = .enabled });
-    counter.tasks_start().write(.{ .tasks_start = .trigger });
+    counter.cc[0].write(.{ .cc = rows_count });
+    counter.mode.write(.{ .mode = .counter });
+    counter.bitmode.write(.{ .bitmode = .@"08bit" });
+    counter.shorts.write(.{ .compare0_clear = .enabled });
+    counter.tasks_start.write(.{ .tasks_start = .trigger });
 
     const stopwatch = nrf54.timer21_s;
-    stopwatch.prescaler().write(.{ .prescaler = 0 });
-    stopwatch.bitmode().write(.{ .bitmode = .@"32bit" });
+    stopwatch.prescaler.write(.{ .prescaler = 0 });
+    stopwatch.bitmode.write(.{ .bitmode = .@"32bit" });
 
     const dppic = nrf54.dppic20_s;
-    dppic.chg(0).write(.{ .ch0 = .included });
-    pwm.publish_pwmperiodend().write(.{ .en = .enabled, .chidx = 0 });
-    saadc.subscribe_sample().write(.{ .en = .enabled, .chidx = 0 });
+    dppic.chg[0].write(.{ .ch0 = .included });
+    pwm.publish_pwmperiodend.write(.{ .en = .enabled, .chidx = 0 });
+    saadc.subscribe_sample.write(.{ .en = .enabled, .chidx = 0 });
 
-    saadc.publish_done().write(.{ .en = .enabled, .chidx = 1 });
-    counter.subscribe_count().write(.{ .en = .enabled, .chidx = 1 });
+    saadc.publish_done.write(.{ .en = .enabled, .chidx = 1 });
+    counter.subscribe_count.write(.{ .en = .enabled, .chidx = 1 });
 
-    counter.publish_compare(0).write(.{ .en = .enabled, .chidx = 2 });
-    pwm.subscribe_nextstep().write(.{ .en = .enabled, .chidx = 2 });
+    counter.publish_compare[0].write(.{ .en = .enabled, .chidx = 2 });
+    pwm.subscribe_nextstep.write(.{ .en = .enabled, .chidx = 2 });
 
-    pwm.publish_seqend(0).write(.{ .en = .enabled, .chidx = 3 });
-    dppic.subscribe_chg(0).dis().write(.{ .en = .enabled, .chidx = 3 });
+    pwm.publish_seqend[0].write(.{ .en = .enabled, .chidx = 3 });
+    dppic.subscribe_chg[0].dis.write(.{ .en = .enabled, .chidx = 3 });
 
-    dppic.chenset().write(.{ .ch0 = .set, .ch1 = .set, .ch2 = .set, .ch3 = .set });
+    dppic.chenset.write(.{ .ch0 = .set, .ch1 = .set, .ch2 = .set, .ch3 = .set });
 
     nrf54.Interrupt.saadc.enable();
-    saadc.intenset().write(.{ .end = .set });
+    saadc.intenset.write(.{ .end = .set });
 
-    pwm.tasks_dma().seq(0).start().write(.{ .start = .trigger });
-    stopwatch.tasks_start().write(.{ .tasks_start = .trigger });
+    pwm.tasks_dma.seq[0].start.write(.{ .start = .trigger });
+    stopwatch.tasks_start.write(.{ .tasks_start = .trigger });
 
     var count: u6 = 0;
     while (true) {
@@ -266,19 +266,19 @@ pub export fn _start() noreturn {
 
             count +%= 1;
 
-            stopwatch.tasks_capture(0).write(.{ .tasks_capture = .trigger });
-            took = stopwatch.cc(0).read().cc / 16;
+            stopwatch.tasks_capture[0].write(.{ .tasks_capture = .trigger });
+            took = stopwatch.cc[0].read().cc / 16;
 
-            dppic.tasks_chg(0).en().write(.{ .en = .trigger });
-            pwm.tasks_dma().seq(0).start().write(.{ .start = .trigger });
-            stopwatch.tasks_clear().write(.{ .tasks_clear = .trigger });
+            dppic.tasks_chg[0].en.write(.{ .en = .trigger });
+            pwm.tasks_dma.seq[0].start.write(.{ .start = .trigger });
+            stopwatch.tasks_clear.write(.{ .tasks_clear = .trigger });
         }
     }
 }
 
 pub fn saadcHandler() callconv(.c) void {
     const saadc = nrf54.saadc_s;
-    saadc.events_end().write(.{ .events_end = .notgenerated });
+    saadc.events_end.write(.{ .events_end = .not_generated });
 
     @memcpy(&scanned, &scanbuf);
     @atomicStore(bool, &process_keys, true, .release);
@@ -286,7 +286,7 @@ pub fn saadcHandler() callconv(.c) void {
 
 pub fn gpiote30Handler() callconv(.c) void {
     const gpiote = nrf54.gpiote30_s;
-    gpiote.events_in(0).write(.{ .events_in = .notgenerated });
+    gpiote.events_in[0].write(.{ .events_in = .not_generated });
 
     @atomicStore(bool, &reset_acc, true, .release);
 }
