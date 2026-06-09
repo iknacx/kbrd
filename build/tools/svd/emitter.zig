@@ -29,7 +29,7 @@ fn Emitter(comptime AdapterData: type) type {
                 return override(ad, e.w, Node{ .peripheral = peripheral });
 
             if (peripheral.description) |desc| e.emitDescription(desc);
-            e.print("pub const {s} = extern struct {{\n", .{peripheral.name});
+            e.print("const {s} = extern struct {{\n", .{peripheral.name});
             e.indent += 1;
 
             for (peripheral.children) |child| switch (child) {
@@ -63,7 +63,7 @@ fn Emitter(comptime AdapterData: type) type {
 
             if (cluster.description) |desc| e.emitDescription(desc);
 
-            e.print("pub const {s} = extern struct {{\n", .{cluster.name});
+            e.print("const {s} = extern struct {{\n", .{cluster.name});
             e.indent += 1;
 
             for (cluster.children) |child| switch (child) {
@@ -80,7 +80,7 @@ fn Emitter(comptime AdapterData: type) type {
             const len = if (cluster.length == 0) 1 else cluster.length;
             if (len > 1 and cluster.stride > offset) {
                 const pad_size = cluster.stride - offset;
-                e.print("    __pad_end: [{d}]u8,\n", .{pad_size});
+                e.print("    ___pad_end: [{d}]u8,\n", .{pad_size});
             }
             e.indent -= 1;
             e.line("};");
@@ -89,7 +89,7 @@ fn Emitter(comptime AdapterData: type) type {
         fn declareCluster(e: *Self, cluster: *const parser.Cluster, offset: u32) !u32 {
             if (cluster.offset > offset) {
                 const pad_size = cluster.offset - offset;
-                e.print("__pad_0x{x}: [{d}]u8,\n", .{ offset, pad_size });
+                e.print("___pad_0x{x}: [{d}]u8,\n", .{ offset, pad_size });
             } else if (cluster.offset < offset) {
                 std.debug.panic("collision detected while emitting: {s}", .{cluster.chainname});
             }
@@ -114,20 +114,20 @@ fn Emitter(comptime AdapterData: type) type {
 
             if (register.description) |desc| e.emitDescription(desc);
 
-            e.print("pub const {s} = extern struct {{\n", .{register.name});
+            e.print("const {s} = extern struct {{\n", .{register.name});
             e.indent += 1;
 
             e.line("raw: u32,");
 
             if (register.length > 1 and register.stride > 4) {
                 const pad_size = register.stride - 4;
-                e.print("    __pad_end: [{d}]u8,\n", .{pad_size});
+                e.print("    ___pad_end: [{d}]u8,\n", .{pad_size});
             }
 
             for (register.fields) |*field| try e.emitField(field);
 
             if (register.readable) {
-                e.line("pub const R = packed struct(u32) {");
+                e.line("const R = packed struct(u32) {");
                 e.indent += 1;
 
                 var current_bit: u32 = 0;
@@ -136,7 +136,7 @@ fn Emitter(comptime AdapterData: type) type {
 
                     if (field.offset > current_bit) {
                         const gap = field.offset - current_bit;
-                        e.print("__{d}: u{d},\n", .{ current_bit, gap });
+                        e.print("___{d}: u{d},\n", .{ current_bit, gap });
                     }
 
                     current_bit = field.offset + field.width;
@@ -156,7 +156,7 @@ fn Emitter(comptime AdapterData: type) type {
                 }
 
                 if (current_bit < 32) {
-                    e.print("__{d}: u{d},\n", .{ current_bit, 32 - current_bit });
+                    e.print("___{d}: u{d},\n", .{ current_bit, 32 - current_bit });
                 }
 
                 e.indent -= 1;
@@ -167,7 +167,7 @@ fn Emitter(comptime AdapterData: type) type {
                 e.line("}");
             }
             if (register.writable) {
-                e.line("pub const W = packed struct(u32) {");
+                e.line("const W = packed struct(u32) {");
                 e.indent += 1;
                 var current_bit: u32 = 0;
                 for (register.fields) |field| {
@@ -175,7 +175,7 @@ fn Emitter(comptime AdapterData: type) type {
 
                     if (field.offset > current_bit) {
                         const gap, const reset = calculatePadding(field.offset, field.reset, current_bit);
-                        e.print("__{d}: u{d} = 0x{x},\n", .{ current_bit, gap, reset });
+                        e.print("___{d}: u{d} = 0x{x},\n", .{ current_bit, gap, reset });
                     }
 
                     current_bit = field.offset + field.width;
@@ -196,7 +196,7 @@ fn Emitter(comptime AdapterData: type) type {
 
                 if (current_bit < 32) {
                     const gap, const reset = calculatePadding(32, register.reset, current_bit);
-                    e.print("__{d}: u{d} = 0x{x},\n", .{ current_bit, gap, reset });
+                    e.print("___{d}: u{d} = 0x{x},\n", .{ current_bit, gap, reset });
                 }
 
                 e.indent -= 1;
@@ -220,7 +220,7 @@ fn Emitter(comptime AdapterData: type) type {
         fn declareRegister(e: *Self, register: *const parser.Register, offset: u32) !u32 {
             if (register.offset > offset) {
                 const pad_size = register.offset - offset;
-                e.print("__pad_0x{x}: [{d}]u8,\n", .{ offset, pad_size });
+                e.print("___pad_0x{x}: [{d}]u8,\n", .{ offset, pad_size });
             } else if (register.offset < offset) {
                 std.debug.panic("collision detected while emitting register: {s}", .{register.chainname});
             }
@@ -244,7 +244,7 @@ fn Emitter(comptime AdapterData: type) type {
                 return override(ad, e.w, Node{ .field = field });
 
             if (field.rw_values.len > 0) {
-                e.print("pub const {s}ValueRW = enum(u{d}) {{\n", .{ field.name, field.width });
+                e.print("const {s}ValueRW = enum(u{d}) {{\n", .{ field.name, field.width });
                 e.indent += 1;
 
                 for (field.rw_values) |*value| {
@@ -257,7 +257,7 @@ fn Emitter(comptime AdapterData: type) type {
             }
 
             if (field.ro_values.len > 0) {
-                e.print("pub const {s}ValueRO = enum(u{d}) {{\n", .{ field.name, field.width });
+                e.print("const {s}ValueRO = enum(u{d}) {{\n", .{ field.name, field.width });
                 e.indent += 1;
 
                 for (field.ro_values) |*value| {
@@ -271,7 +271,7 @@ fn Emitter(comptime AdapterData: type) type {
             }
 
             if (field.wo_values.len > 0) {
-                e.print("pub const {s}ValueWO = enum(u{d}) {{\n", .{ field.name, field.width });
+                e.print("const {s}ValueWO = enum(u{d}) {{\n", .{ field.name, field.width });
                 e.indent += 1;
 
                 for (field.wo_values) |*value| {
@@ -346,12 +346,12 @@ fn Emitter(comptime AdapterData: type) type {
                 \\    busFault: ExceptionHandler = unhandledException,
                 \\    usageFault: ExceptionHandler = unhandledException,
                 \\    secureFault: ExceptionHandler = unhandledException,
-                \\    __e08: u32 = 0,
-                \\    __e09: u32 = 0,
-                \\    __e10: u32 = 0,
+                \\    ___e08: u32 = 0,
+                \\    ___e09: u32 = 0,
+                \\    ___e10: u32 = 0,
                 \\    svCall: ExceptionHandler = unhandledException,
                 \\    debugMonitor: ExceptionHandler = unhandledException,
-                \\    __e13: u32 = 0,
+                \\    ___e13: u32 = 0,
                 \\    pendSV: ExceptionHandler = unhandledException,
                 \\    sysTick: ExceptionHandler = unhandledException,
                 \\
