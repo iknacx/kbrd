@@ -1,122 +1,188 @@
 const std = @import("std");
 
-var strip: bool = false;
-var optimize: std.builtin.OptimizeMode = .ReleaseSafe;
+const Target = enum {
+    // Supporting both LM20A and LM20B
+    // Both SoC's are identical except for the AXONS peripheral (checked at comptime)
+    lm20,
+    l15,
 
-pub fn moduleFromSVD(b: *std.Build, generator: *std.Build.Step.Compile, target: std.Build.ResolvedTarget, path: []const u8, module_name: []const u8) *std.Build.Module {
+    fn dir(self: Target) []const u8 {
+        return switch (self) {
+            .lm20 => "nRF54LM20",
+            .l15 => "nRF54L15",
+        };
+    }
+};
+
+const Core = enum {
+    application,
+    flpr,
+
+    fn resolvedTarget(self: Core, b: *std.Build) std.Build.ResolvedTarget {
+        return switch (self) {
+            .application => b.resolveTargetQuery(.{
+                .cpu_arch = .thumb,
+                .cpu_model = .{ .explicit = &std.Target.arm.cpu.cortex_m33 },
+                .os_tag = .freestanding,
+                .abi = .eabihf,
+            }),
+            .flpr => b.resolveTargetQuery(.{
+                .cpu_arch = .riscv32,
+                .cpu_model = .{ .explicit = &std.Target.riscv.cpu.rv32emc },
+                .os_tag = .freestanding,
+                .abi = .ilp32,
+            }),
+        };
+    }
+};
+
+const LinkerKind = enum { boot, app };
+
+const App = struct {
+    name: []const u8,
+    root: []const u8,
+    core: Core = .application,
+    linker: LinkerKind = .app,
+    target: ?Target = null,
+    imports: []const std.Build.Module.Import = &.{},
+};
+
+const BuildOpts = struct {
+    target: std.Build.ResolvedTarget,
+    optimize: std.builtin.OptimizeMode,
+    strip: bool,
+};
+
+fn generatePAC(
+    b: *std.Build,
+    generator: *std.Build.Step.Compile,
+    opts: BuildOpts,
+    t: Target,
+    core: Core,
+) *std.Build.Module {
+    const svd_path = b.fmt("vendor/{s}/{t}.svd", .{ t.dir(), core });
     const command = b.addRunArtifact(generator);
-    command.addFileArg(b.path(path));
-    const output = command.addOutputFileArg(b.fmt("generated_{s}.zig", .{module_name}));
+    command.addFileArg(b.path(svd_path));
+    const output = command.addOutputFileArg(b.fmt("pac_{t}_{t}.zig", .{ t, core }));
 
-    return b.addModule("nrf54l", .{
+    return b.addModule(b.fmt("{t}_{t}", .{ t, core }), .{
         .root_source_file = output,
-        .strip = strip,
-        .target = target,
-        .optimize = optimize,
+        .strip = opts.strip,
+        .target = opts.target,
+        .optimize = opts.optimize,
     });
 }
 
-pub fn build(b: *std.Build) void {
-    strip = b.option(bool, "strip", "strip binary") orelse false;
+fn addFirmware(
+    b: *std.Build,
+    app: App,
+    t: Target,
+    opts: BuildOpts,
+    linker_script: std.Build.LazyPath,
+    base_imports: []const std.Build.Module.Import,
+) void {
+    const exe = b.addExecutable(.{
+        .name = b.fmt("{s}_{t}", .{ app.name, t }),
+        .root_module = b.createModule(.{
+            .root_source_file = b.path(app.root),
+            .target = opts.target,
+            .optimize = opts.optimize,
+            .strip = opts.strip,
+            .imports = base_imports,
+        }),
+    });
 
-    optimize = switch (b.standardOptimizeOption(.{})) {
-        .ReleaseSmall => .ReleaseSmall,
-        else => .ReleaseSafe,
-    };
+    for (app.imports) |imp| exe.root_module.addImport(imp.name, imp.module);
+
+    exe.setLinkerScript(linker_script);
+    b.installArtifact(exe);
+}
+
+pub fn build(b: *std.Build) void {
+    // Avoid compiling in debug mode
+    const optimize: std.builtin.OptimizeMode = if (b.standardOptimizeOption(.{}) == .small) .small else .safe;
+    const strip = optimize == .small;
 
     const host = b.standardTargetOptions(.{});
 
-    const rp2040_target = b.resolveTargetQuery(.{
-        .cpu_arch = .thumb,
-        .cpu_model = .{ .explicit = &std.Target.arm.cpu.cortex_m0plus },
-        .os_tag = .freestanding,
-        .abi = .eabi,
-    });
+    const app_opts: BuildOpts = .{
+        .target = Core.application.resolvedTarget(b),
+        .optimize = optimize,
+        .strip = strip,
+    };
 
-    const nrf54l_target = b.resolveTargetQuery(.{
-        .cpu_arch = .thumb,
-        .cpu_model = .{ .explicit = &std.Target.arm.cpu.cortex_m33 },
-        .os_tag = .freestanding,
-        .abi = .eabihf,
-    });
+    const flpr_opts: BuildOpts = .{
+        .target = Core.flpr.resolvedTarget(b),
+        .optimize = optimize,
+        .strip = strip,
+    };
 
     // Generators
-    const svd2zig = b.addExecutable(.{
-        .name = "svd2zig",
+    const genpac = b.addExecutable(.{
+        .name = "genpac",
         .root_module = b.createModule(.{
-            .root_source_file = b.path("build/tools/svd.zig"),
+            .root_source_file = b.path("tools/genpac/main.zig"),
             .target = host,
             .optimize = optimize,
         }),
     });
 
-    const elf2uf2 = b.addExecutable(.{
-        .name = "elf2uf2",
-        .root_module = b.createModule(.{
-            .root_source_file = b.path("build/tools/uf2.zig"),
-            .target = host,
-            .optimize = optimize,
-        }),
-    });
+    for (std.meta.tags(Target)) |t| {
+        const pac_app = generatePAC(b, genpac, app_opts, t, .application);
+        const pac_flpr = generatePAC(b, genpac, flpr_opts, t, .flpr);
 
-    // Modules
-    const nrf54l = moduleFromSVD(b, svd2zig, nrf54l_target, "vendor/nrf54l/nrf54l_app.svd", "nrf54l");
-    const rp2040 = moduleFromSVD(b, svd2zig, rp2040_target, "vendor/rp2040/rp2040.svd", "rp2040");
-
-    const bridge = b.addExecutable(.{
-        .name = "bridge",
-        .root_module = b.createModule(.{
-            .root_source_file = b.path("src/bridge/main.zig"),
-            .strip = strip,
-            .target = rp2040_target,
-            .optimize = optimize,
+        const driver_module = b.createModule(.{
+            .root_source_file = b.path("src/driver/root.zig"),
             .imports = &.{
-                .{ .name = "rp2040", .module = rp2040 },
+                .{ .name = "pac", .module = pac_app },
             },
-        }),
-    });
+        });
 
-    bridge.setLinkerScript(b.path("build/linker/bridge.ld"));
-    const bridge_bin = bridge.addObjCopy(.{ .format = .bin });
-    b.installArtifact(bridge);
+        const wf = b.addWriteFiles();
+        const boot_ld = wf.add("boot.ld", b.fmt(
+            \\INCLUDE "vendor/{s}/memory.ld"
+            \\INCLUDE "vendor/common/boot.ld"
+        , .{t.dir()}));
 
-    const gen_bridge_uf2 = b.addRunArtifact(elf2uf2);
-    gen_bridge_uf2.addFileArg(bridge_bin.getOutput());
-    const bridge_uf2 = gen_bridge_uf2.addOutputFileArg("bridge.uf2");
+        const app_ld = wf.add("app.ld", b.fmt(
+            \\INCLUDE "vendor/{s}/memory.ld"
+            \\INCLUDE "vendor/common/app.ld"
+        , .{t.dir()}));
 
-    const install_bridge_uf2 = b.addInstallBinFile(bridge_uf2, "bridge.uf2");
-    b.getInstallStep().dependOn(&install_bridge_uf2.step);
+        const app_imports: []const std.Build.Module.Import = &.{
+            .{ .name = "pac", .module = pac_app },
+            .{ .name = "driver", .module = driver_module },
+        };
 
-    const boot = b.addExecutable(.{
-        .name = "boot",
-        .root_module = b.createModule(.{
-            .root_source_file = b.path("src/boot/main.zig"),
-            .target = nrf54l_target,
-            .optimize = optimize,
-            .strip = strip,
-            .imports = &.{
-                .{ .name = "nrf54l", .module = nrf54l },
-            },
-        }),
-    });
+        const flpr_imports: []const std.Build.Module.Import = &.{
+            .{ .name = "pac", .module = pac_flpr },
+            .{ .name = "driver", .module = driver_module },
+        };
 
-    boot.setLinkerScript(b.path("build/linker/boot.ld"));
-    b.installArtifact(boot);
+        const apps = [_]App{
+            .{ .name = "boot", .root = "src/boot/main.zig", .linker = .boot },
+            .{ .name = "kbd", .root = "src/kbd/main.zig" },
+        };
 
-    const kbd = b.addExecutable(.{
-        .name = "kbd",
-        .root_module = b.createModule(.{
-            .root_source_file = b.path("src/kbd/main.zig"),
-            .target = nrf54l_target,
-            .optimize = optimize,
-            .strip = strip,
+        for (apps) |app| {
+            if (app.target) |only| if (only != t) continue;
 
-            .imports = &.{
-                .{ .name = "nrf54l", .module = nrf54l },
-            },
-        }),
-    });
+            if (app.core == .flpr) {
+                const fail = b.addFail("FLPR core not available yet");
+                b.getInstallStep().dependOn(&fail.step);
+                return;
+            }
 
-    kbd.setLinkerScript(b.path("build/linker/app.ld"));
-    b.installArtifact(kbd);
+            const core_opts, const base_imports = switch (app.core) {
+                .application => .{ app_opts, app_imports },
+                .flpr => .{ flpr_opts, flpr_imports },
+            };
+
+            const ld = switch (app.linker) {
+                .boot => boot_ld,
+                .app => app_ld,
+            };
+            addFirmware(b, app, t, core_opts, ld, base_imports);
+        }
+    }
 }

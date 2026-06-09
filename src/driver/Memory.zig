@@ -79,7 +79,7 @@ pub const Slot = struct {
 /// slot signature written at the absolute end of the slot
 ///
 /// it is 128-bit long because current RRAM wordline is 128 bits
-const Footer = packed struct(u128) {
+const Footer = bitpack struct(u128) {
     const MAGIC = 0xF007;
 
     magic: u16,

@@ -1,9 +1,7 @@
 const std = @import("std");
-const parser = @import("svd/parser.zig");
-const emitter = @import("svd/emitter.zig");
-const sanitizer = @import("svd/sanitizer.zig");
-
-const adapter = @import("svd/adapters/nrf54.zig");
+const parser = @import("parser.zig");
+const emitter = @import("emitter.zig");
+const sanitizer = @import("sanitizer.zig");
 
 pub fn main(init: std.process.Init) !void {
     var args = init.minimal.args.iterate();
@@ -30,7 +28,6 @@ pub fn main(init: std.process.Init) !void {
 
     const peripherals, const interrupts = try parser.parse(allocator, mmap.memory);
 
-    try adapter.transform(allocator, peripherals);
     try sanitizer.sanitize(allocator, peripherals, interrupts);
 
     const outf = try std.Io.Dir.cwd().createFile(init.io, out, .{});
@@ -40,6 +37,6 @@ pub fn main(init: std.process.Init) !void {
     var outw = outf.writer(init.io, &buffer);
     const w = &outw.interface;
 
-    try emitter.emit(adapter.AdapterData, w, peripherals, interrupts);
+    try emitter.emit(w, peripherals, interrupts);
     try w.flush();
 }

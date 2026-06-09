@@ -8,7 +8,7 @@
 // > mww 0x5004B500 0               (disable writable rram)
 // > reset run
 
-const nrf54 = @import("nrf54l");
+const pac = @import("pac");
 
 extern var __data_start: u32;
 extern const __data_size: u32;
@@ -19,7 +19,7 @@ extern const __bss_size: u32;
 extern const __stack_start: anyopaque;
 
 export const vector_table align(4) linksection(".vectors") = blk: {
-    var vt = nrf54.VectorTable{
+    var vt = pac.VectorTable{
         .sp = &__stack_start,
         .reset = &_start,
     };
@@ -31,7 +31,7 @@ export const vector_table align(4) linksection(".vectors") = blk: {
 
 /// prevent AP-LOCK so I can debug without ERASEALL (wasting RRAM endurance)
 fn enableDebugPort() void {
-    const domain = &nrf54.tampc_s.protect.domain;
+    const domain = &pac.tampc_s.protect.domain;
     { // enable invasive debug
         const ctrl = &domain.dbgen.ctrl;
         ctrl.write(.{
@@ -75,8 +75,8 @@ pub export fn _start() noreturn {
     const bss_size: usize = @intFromPtr(&__bss_size);
     for (0..bss_size / 4) |i| bss_ptr[i] = 0;
 
-    const p0 = nrf54.p0_s;
-    const p2 = nrf54.p2_s;
+    const p0 = pac.p0_s;
+    const p2 = pac.p2_s;
 
     p0.pin_cnf[0].write(.{
         .dir = .input,
@@ -92,7 +92,7 @@ pub export fn _start() noreturn {
         .input = .disconnect,
     });
 
-    const gpiote = nrf54.gpiote30_s;
+    const gpiote = pac.gpiote30_s;
     gpiote.config[0].write(.{
         .mode = .event,
         .port = 0,
@@ -101,17 +101,17 @@ pub export fn _start() noreturn {
     });
 
     // setup interrupt
-    nrf54.Interrupt.enable(.gpiote30_0);
+    pac.Interrupt.enable(.gpiote30_0);
     gpiote.intenset0.write(.{ .in0 = .set });
 
-    const timer = nrf54.timer00_s;
+    const timer = pac.timer00_s;
     timer.cc[0].write(.{ .cc = 500_000 });
     timer.prescaler.write(.{ .prescaler = 4 });
     timer.bitmode.write(.{ .bitmode = .@"32bit" });
     timer.shorts.write(.{ .compare0_clear = .enabled });
 
     // setup interrupt and start timer
-    nrf54.Interrupt.enable(.timer00);
+    pac.Interrupt.enable(.timer00);
     timer.intenset.write(.{ .compare0 = .set });
     timer.tasks_start.write(.{ .tasks_start = .trigger });
 
@@ -119,7 +119,7 @@ pub export fn _start() noreturn {
 
     // timer: disable interrupts
     timer.intenclr.write(.{ .compare0 = .clear });
-    nrf54.Interrupt.disable(.timer00);
+    pac.Interrupt.disable(.timer00);
 
     // timer: stop and clear register
     timer.tasks_stop.write(.{ .tasks_stop = .trigger });
@@ -130,7 +130,7 @@ pub export fn _start() noreturn {
 
     // gpiote: disable interrupts
     gpiote.intenclr0.write(.{ .in0 = .clear });
-    nrf54.Interrupt.disable(.gpiote30_0);
+    pac.Interrupt.disable(.gpiote30_0);
 
     // gpiote: clear register
     gpiote.config[0].write(.{});
@@ -163,8 +163,8 @@ pub export fn _start() noreturn {
 }
 
 fn timerHandle() callconv(.c) void {
-    const p2 = nrf54.p2_s;
-    const timer = nrf54.timer00_s;
+    const p2 = pac.p2_s;
+    const timer = pac.timer00_s;
 
     // clear interrupt
     timer.events_compare[0].write(.{ .events_compare = .not_generated });
@@ -179,8 +179,8 @@ fn timerHandle() callconv(.c) void {
 }
 
 fn gpioteHandle() callconv(.c) void {
-    const p2 = nrf54.p2_s;
-    const gpiote = nrf54.gpiote30_s;
+    const p2 = pac.p2_s;
+    const gpiote = pac.gpiote30_s;
 
     // clear interrupt
     gpiote.events_in[0].write(.{ .events_in = .not_generated });

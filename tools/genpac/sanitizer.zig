@@ -2,13 +2,13 @@ const std = @import("std");
 const parser = @import("parser.zig");
 
 const reserved: std.StaticStringMap(void) = .initComptime(.{
-    .{"fn"},  .{"var"},   .{"await"}, .{"resume"}, .{"orelse"},   .{"continue"},
-    .{"if"},  .{"else"},  .{"while"}, .{"extern"}, .{"opaque"},   .{"noinline"},
-    .{"or"},  .{"enum"},  .{"break"}, .{"switch"}, .{"inline"},   .{"volatile"},
-    .{"and"}, .{"test"},  .{"align"}, .{"export"}, .{"noalias"},  .{"nosuspend"},
-    .{"asm"}, .{"async"}, .{"defer"}, .{"return"}, .{"suspend"},  .{"unreachable"},
-    .{"pub"}, .{"union"}, .{"catch"}, .{"struct"}, .{"errdefer"}, .{"threadlocal"},
-    .{"try"}, .{"const"}, .{"error"}, .{"packed"}, .{"comptime"}, .{"usingnamespace"},
+    .{"fn"},  .{"var"},   .{"await"}, .{"resume"},  .{"orelse"},   .{"continue"},
+    .{"if"},  .{"else"},  .{"while"}, .{"extern"},  .{"opaque"},   .{"noinline"},
+    .{"or"},  .{"enum"},  .{"break"}, .{"switch"},  .{"inline"},   .{"volatile"},
+    .{"and"}, .{"test"},  .{"align"}, .{"export"},  .{"noalias"},  .{"nosuspend"},
+    .{"asm"}, .{"async"}, .{"defer"}, .{"return"},  .{"suspend"},  .{"unreachable"},
+    .{"pub"}, .{"union"}, .{"catch"}, .{"struct"},  .{"errdefer"}, .{"threadlocal"},
+    .{"try"}, .{"const"}, .{"error"}, .{"bitpack"}, .{"comptime"}, .{"usingnamespace"},
     .{"for"},
 });
 
@@ -18,8 +18,13 @@ pub fn sanitize(allocator: std.mem.Allocator, peripherals: []parser.Peripheral, 
 }
 
 fn sanitizePeripheral(allocator: std.mem.Allocator, peripheral: *parser.Peripheral) !void {
-    peripheral.name = try normalize(allocator, peripheral.name, false);
+    const raw_name = std.mem.cutPrefix(u8, peripheral.name, "GLOBAL_") orelse peripheral.name;
+    peripheral.name = try normalize(allocator, raw_name, false);
     peripheral.snake_name = try normalize(allocator, peripheral.name, true);
+
+    if (peripheral.inherit) |*inherit| {
+        inherit.* = std.mem.cutPrefix(u8, inherit.*, "GLOBAL_") orelse inherit.*;
+    }
 
     for (peripheral.children) |*child| switch (child.*) {
         .cluster => |*c| try sanitizeCluster(allocator, c, peripheral.name),

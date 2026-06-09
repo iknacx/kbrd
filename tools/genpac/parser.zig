@@ -1,5 +1,5 @@
 const std = @import("std");
-const Element = @import("../xml.zig").Element;
+const Element = @import("xml.zig").Element;
 
 pub const Child = union(enum) {
     cluster: Cluster,
@@ -22,8 +22,6 @@ pub const Peripheral = struct {
 
     inherit: ?[]const u8 = null,
     children: []Child = &.{},
-
-    adapter_data: ?*anyopaque = null,
 
     pub fn parse(allocator: std.mem.Allocator, root: *Element, node: *Element, interrupts: *std.ArrayList(Interrupt)) !Peripheral {
         const name = try node.findText("name");
@@ -107,8 +105,6 @@ pub const Cluster = struct {
     stride: usize = 0,
     children: []Child = &.{},
 
-    adapter_data: ?*anyopaque = null,
-
     pub fn parse(allocator: std.mem.Allocator, node: *Element, p_reset: u32, p_access: []const u8) !Cluster {
         const name = try node.findText("name");
         const offset = try node.findInt(u32, "addressOffset");
@@ -184,8 +180,6 @@ pub const Register = struct {
     readable: bool,
     writable: bool,
 
-    adapter_data: ?*anyopaque = null,
-
     pub fn parse(allocator: std.mem.Allocator, node: *Element, p_reset: u32, p_access: []const u8) !Register {
         const name = try node.findText("name");
         const offset = try node.findInt(u32, "addressOffset");
@@ -254,8 +248,6 @@ pub const Field = struct {
     ro_values: []Value = &.{},
     rw_values: []Value = &.{},
     wo_values: []Value = &.{},
-
-    adapter_data: ?*anyopaque = null,
 
     pub fn parse(allocator: std.mem.Allocator, node: *Element, p_reset: u32, p_access: []const u8) !Field {
         const name = try node.findText("name");
@@ -375,8 +367,6 @@ pub const Value = struct {
     name: []const u8,
     description: ?[]const u8 = null,
     value: u32,
-
-    adapter_data: ?*anyopaque = null,
 
     pub fn parse(node: *Element) !Value {
         return Value{

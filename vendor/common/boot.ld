@@ -1,0 +1,7 @@
+REGION_ALIAS("REGION_CODE", FLASH)
+REGION_ALIAS("REGION_DATA", RAM1)
+REGION_ALIAS("REGION_RAM", RAM1)
+REGION_ALIAS("REGION_DMA", RAM1)
+
+/* relative to project root */
+INCLUDE "vendor/common/sections.ld"
