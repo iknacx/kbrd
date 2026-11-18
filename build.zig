@@ -50,7 +50,6 @@ const App = struct {
 const BuildOpts = struct {
     target: std.Build.ResolvedTarget,
     optimize: std.builtin.OptimizeMode,
-    strip: bool,
 };
 
 fn generatePAC(
@@ -67,7 +66,6 @@ fn generatePAC(
 
     return b.addModule(b.fmt("{t}_{t}", .{ t, core }), .{
         .root_source_file = output,
-        .strip = opts.strip,
         .target = opts.target,
         .optimize = opts.optimize,
     });
@@ -87,10 +85,12 @@ fn addFirmware(
             .root_source_file = b.path(app.root),
             .target = opts.target,
             .optimize = opts.optimize,
-            .strip = opts.strip,
+            .strip = if (app.linker == .app) false else null,
             .imports = base_imports,
         }),
     });
+
+    if (app.linker == .app) exe.link_emit_relocs = true;
 
     for (app.imports) |imp| exe.root_module.addImport(imp.name, imp.module);
 
@@ -106,22 +106,18 @@ fn addFirmware(
 }
 
 pub fn build(b: *std.Build) void {
-    // Avoid compiling in debug mode
     const optimize = b.standardOptimizeOption(.{});
-    const strip = optimize == .small;
 
     const host = b.standardTargetOptions(.{});
 
     const app_opts: BuildOpts = .{
         .target = Core.application.resolvedTarget(b),
         .optimize = if (optimize == .small) .small else .safe,
-        .strip = strip,
     };
 
     const flpr_opts: BuildOpts = .{
         .target = Core.flpr.resolvedTarget(b),
         .optimize = if (optimize == .small) .small else .safe,
-        .strip = strip,
     };
 
     // Tools
