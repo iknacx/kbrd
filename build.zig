@@ -94,30 +94,37 @@ fn addFirmware(
 
     for (app.imports) |imp| exe.root_module.addImport(imp.name, imp.module);
 
+    const bin = b.addObjCopy(exe.getEmittedBin(), .{ .format = .binary });
+
+    b.getInstallStep().dependOn(&b.addInstallBinFile(
+        bin.getOutput(),
+        b.fmt("{s}_{t}.bin", .{ app.name, t }),
+    ).step);
+
     exe.setLinkerScript(linker_script);
     b.installArtifact(exe);
 }
 
 pub fn build(b: *std.Build) void {
     // Avoid compiling in debug mode
-    const optimize: std.builtin.OptimizeMode = if (b.standardOptimizeOption(.{}) == .small) .small else .safe;
+    const optimize = b.standardOptimizeOption(.{});
     const strip = optimize == .small;
 
     const host = b.standardTargetOptions(.{});
 
     const app_opts: BuildOpts = .{
         .target = Core.application.resolvedTarget(b),
-        .optimize = optimize,
+        .optimize = if (optimize == .small) .small else .safe,
         .strip = strip,
     };
 
     const flpr_opts: BuildOpts = .{
         .target = Core.flpr.resolvedTarget(b),
-        .optimize = optimize,
+        .optimize = if (optimize == .small) .small else .safe,
         .strip = strip,
     };
 
-    // Generators
+    // Tools
     const genpac = b.addExecutable(.{
         .name = "genpac",
         .root_module = b.createModule(.{
@@ -126,6 +133,22 @@ pub fn build(b: *std.Build) void {
             .optimize = optimize,
         }),
     });
+
+    const flasher = b.addExecutable(.{
+        .name = "flasher",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("tools/flasher/main.zig"),
+            .target = host,
+            .optimize = optimize,
+        }),
+    });
+
+    const flash = b.addRunArtifact(flasher);
+    flash.addPassthruArgs();
+    flash.step.dependOn(b.getInstallStep());
+    b.step("flash", "run flasher").dependOn(&flash.step);
+
+    b.installArtifact(flasher);
 
     for (std.meta.tags(Target)) |t| {
         const pac_app = generatePAC(b, genpac, app_opts, t, .application);

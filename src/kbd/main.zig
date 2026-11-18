@@ -50,8 +50,9 @@ pub fn main() !void {
     // init uart in port 1, tx: 9, rx: 8
     uart.init(1, 9, 8);
 
-    try uart.writer.print("\r\nKBD v0.0.0 - Bootloader", .{});
+    try uart.writer.print("\r\nKBD v0.0.1 - Main Firmware", .{});
     try uart.writer.print("\r\nSend the payload or type help", .{});
+    try uart.writer.print("\r\nTesting flasher", .{});
     try uart.writer.print("\r\n>", .{});
     try uart.writer.flush();
 

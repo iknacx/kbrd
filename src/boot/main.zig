@@ -8,7 +8,9 @@
 // > mww 0x5004B500 0               (disable writable rram)
 // > reset run
 
+const std = @import("std");
 const pac = @import("pac");
+const driver = @import("driver");
 
 extern var __data_start: u32;
 extern const __data_size: u32;
@@ -26,6 +28,7 @@ export const vector_table align(4) linksection(".vectors") = blk: {
 
     vt.setInterrupt(.timer00, &timerHandle);
     vt.setInterrupt(.gpiote30_0, &gpioteHandle);
+    vt.setInterrupt(.serial21, &uartHandle);
     break :blk vt;
 };
 
@@ -61,6 +64,14 @@ fn enableDebugPort() void {
 
 var led_on = true;
 var button_pressed = false;
+
+const RxState = enum { sync_aa, sync_55, size, payload, done };
+
+var uart = driver.Uart{};
+var rx_byte: [1]u8 align(4) = undefined;
+var size_buf: [4]u8 align(4) = undefined;
+var rx_state: RxState = .sync_aa;
+
 pub export fn _start() noreturn {
     enableDebugPort();
 
@@ -74,6 +85,11 @@ pub export fn _start() noreturn {
     const bss_ptr: [*]u32 = @ptrCast(&__bss_start);
     const bss_size: usize = @intFromPtr(&__bss_size);
     for (0..bss_size / 4) |i| bss_ptr[i] = 0;
+
+    // initialize HFXO (crystal oscillator)
+    pac.clock_s.tasks_xostart.write(.{ .tasks_xostart = .trigger });
+    while (pac.clock_s.events_xostarted.read().events_xostarted != .generated) {}
+    pac.clock_s.events_xostarted.write(.{ .events_xostarted = .not_generated });
 
     const p0 = pac.p0_s;
     const p2 = pac.p2_s;
@@ -115,7 +131,21 @@ pub export fn _start() noreturn {
     timer.intenset.write(.{ .compare0 = .set });
     timer.tasks_start.write(.{ .tasks_start = .trigger });
 
+    // UART SETUP
+    uart.init(1, 9, 8);
+
+    pac.uarte21_s.intenset.write(.{ .dmarxend = .set });
+    pac.Interrupt.enable(.serial21);
+
+    uart.recv(&rx_byte, false);
+
     while (!button_pressed) asm volatile ("wfi" ::: .{ .memory = true });
+
+    pac.uarte21_s.intenclr.write(.{ .dmarxend = .clear });
+    pac.Interrupt.disable(.serial21);
+    pac.uarte21_s.tasks_dma.rx.stop.write(.{ .stop = .trigger });
+    pac.uarte21_s.events_dma.rx.end.write(.{ .end = .not_generated });
+    pac.uarte21_s.enable.write(.{ .enable = .disabled });
 
     // timer: disable interrupts
     timer.intenclr.write(.{ .compare0 = .clear });
@@ -151,6 +181,7 @@ pub export fn _start() noreturn {
     const app_handler: *const fn () callconv(.c) noreturn = @ptrFromInt(app_reset.*);
 
     asm volatile (
+        \\dsb
         \\msr msp, %[stack_val]
         \\isb
         \\bx %[jump_addr]
@@ -189,6 +220,49 @@ fn gpioteHandle() callconv(.c) void {
     p2.outclr.write(.{ .pin0 = .clear });
 
     button_pressed = true;
+}
+
+fn uartHandle() callconv(.c) void {
+    const uarte = pac.uarte21_s;
+    uarte.events_dma.rx.end.write(.{ .end = .not_generated });
+    uarte.errorsrc.write(.{ .overrun = true, .parity = true, .framing = true, .@"break" = true });
+
+    switch (rx_state) {
+        .sync_aa => {
+            if (rx_byte[0] == 0xAA) rx_state = .sync_55;
+            uart.recv(&rx_byte, false);
+        },
+        .sync_55 => {
+            if (rx_byte[0] == 0x55) {
+                rx_state = .size;
+                uart.recv(&size_buf, false);
+            } else {
+                if (rx_byte[0] != 0xAA) rx_state = .sync_aa;
+                uart.recv(&rx_byte, false);
+            }
+        },
+        .size => {
+            const len = std.mem.readInt(u32, &size_buf, .little);
+            if (len == 0 or len > 0xFFFF) {
+                rx_state = .sync_aa;
+                uart.recv(&rx_byte, false);
+                return;
+            }
+
+            rx_state = .payload;
+            const ram: [*]u8 = @ptrFromInt(0x2000_0000);
+            uart.recv(ram[0..len], false);
+
+            uart.writer.writeAll("OK") catch unreachable;
+            uart.writer.flush() catch unreachable;
+        },
+        .payload => {
+            rx_state = .done;
+            uart.writer.writeAll("OK") catch unreachable;
+            uart.writer.flush() catch unreachable;
+        },
+        .done => {},
+    }
 }
 
 pub fn panic(_: []const u8, _: ?*@import("std").builtin.StackTrace, _: ?usize) noreturn {

@@ -47,6 +47,8 @@
           zigPkg
           zigPkg.zls
           pkgs.gdb
+          pkgs.minicom
+
           (openocdMaster pkgs)
         ];
       };
