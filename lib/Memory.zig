@@ -15,8 +15,9 @@ mem: []u8,
 pages: usize,
 
 pub const Slot = struct {
-    const Kind = enum(u16) {
-        code = 0xC0DE, // main program
+    pub const Kind = enum(u16) {
+        code = 0xC0DE, // main program (arm)
+        flpr = 0xF192, // flpr program (rv32)
         data = 0xDA7A, // key layer + misc data
         call = 0xCA11, // key actions callback
         _, // prevent errors by corrupted slots
@@ -211,14 +212,16 @@ pub fn alloc(self: Memory, kind: Slot.Kind, page_count: usize) !Slot {
 
     // temporal struct to save protected slot page offset range
     const Region = struct { start: usize, end: usize };
-    var regions = [_]?Region{ null, null };
 
     const protect = switch (kind) {
-        .code => [_]Slot.Kind{ .data, .call },
-        .data => [_]Slot.Kind{ .code, .call },
-        .call => [_]Slot.Kind{ .code, .data },
+        .code => [_]Slot.Kind{ .flpr, .data, .call },
+        .flpr => [_]Slot.Kind{ .code, .data, .call },
+        .data => [_]Slot.Kind{ .flpr, .code, .call },
+        .call => [_]Slot.Kind{ .flpr, .code, .data },
         else => return error.InvalidFooter,
     };
+
+    var regions: [protect.len]?Region = @splat(null);
 
     for (protect, 0..) |k, i| if (self.find(k, 0)) |slot| {
         const r_start = self.getOffset(slot);

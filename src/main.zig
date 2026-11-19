@@ -38,6 +38,10 @@ pub fn main() !void {
     try uart.writer.print("\r\n>", .{});
     try uart.writer.flush();
 
+    if (pac.vpr00_s.initpc.read().initpc != 0) {
+        pac.vpr00_s.cpurun.write(.{ .en = .running });
+    }
+
     // var buf: [2]u8 = undefined;
     while (true) {
         // try uart.reader.readSliceAll(&buf);

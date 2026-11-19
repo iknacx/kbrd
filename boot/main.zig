@@ -65,16 +65,15 @@ const RxState = union(enum) {
     const Payload = struct { slot: lib.Memory.Slot, len: u32 };
     sync_aa,
     sync_55,
-    size,
+    meta,
     payload: Payload,
     crc_check: Payload,
-    done,
 };
 
 var uart = lib.Uart{};
 var rx_byte: [1]u8 align(4) = undefined;
 var crc_buf: [4]u8 align(4) = undefined;
-var size_buf: [4]u8 align(4) = undefined;
+var meta_buf: [6]u8 align(4) = undefined;
 var rx_state: RxState = .sync_aa;
 
 pub export fn _start() noreturn {
@@ -184,6 +183,11 @@ pub export fn _start() noreturn {
     p0.pin_cnf[0].write(.{});
     p2.pin_cnf[0].write(.{});
 
+    if (mem.find(.flpr, 0)) |flpr| {
+        pac.spu00_s.periph[12].perm.write(.{ .secattr = .secure, .dmasec = .secure });
+        pac.vpr00_s.initpc.write(.{ .initpc = @intFromPtr(flpr.data.ptr) });
+    }
+
     // disable all interrupts
     asm volatile ("cpsid i" ::: .{ .memory = true });
 
@@ -195,7 +199,7 @@ pub export fn _start() noreturn {
     const app_stack: *const volatile u32 = @ptrFromInt(app_base);
     const app_reset: *const volatile u32 = @ptrFromInt(app_base + 4);
 
-    const app_handler: *const fn () callconv(.c) noreturn = @ptrFromInt(app_reset.*);
+    const app_handler: *const fn () callconv(pac.exception) noreturn = @ptrFromInt(app_reset.*);
 
     asm volatile (
         \\dsb
@@ -210,7 +214,7 @@ pub export fn _start() noreturn {
     unreachable;
 }
 
-fn timerHandle() callconv(.c) void {
+fn timerHandle() callconv(pac.interrupt) void {
     const p2 = pac.p2_s;
     const timer = pac.timer00_s;
 
@@ -226,7 +230,7 @@ fn timerHandle() callconv(.c) void {
     }
 }
 
-fn gpioteHandle() callconv(.c) void {
+fn gpioteHandle() callconv(pac.interrupt) void {
     const p2 = pac.p2_s;
     const gpiote = pac.gpiote30_s;
 
@@ -239,7 +243,7 @@ fn gpioteHandle() callconv(.c) void {
     button_pressed.store(true, .release);
 }
 
-fn uartHandle() callconv(.c) void {
+fn uartHandle() callconv(pac.interrupt) void {
     const uarte = pac.uarte21_s;
     uarte.events_dma.rx.end.write(.{ .end = .not_generated });
 
@@ -254,22 +258,26 @@ fn processUpdate(mem: *lib.Memory) void {
         },
         .sync_55 => {
             if (rx_byte[0] == 0x55) {
-                rx_state = .size;
-                uart.recv(&size_buf, false);
+                rx_state = .meta;
+                uart.recv(&meta_buf, false);
             } else {
                 if (rx_byte[0] != 0xAA) rx_state = .sync_aa;
                 uart.recv(&rx_byte, false);
             }
         },
-        .size => {
-            const len = std.mem.readInt(u32, &size_buf, .little);
+        .meta => {
+            const len = std.mem.readInt(u32, meta_buf[0..4], .little);
             if (len == 0 or len > 0xFFFF) {
                 rx_state = .sync_aa;
                 uart.recv(&rx_byte, false);
                 return;
             }
 
-            const slot = mem.alloc(.code, @divCeil(len + 16, lib.Memory.PAGE_SIZE)) catch {
+            // SAFETY: mem.alloc already checks if it's the right value
+            const raw = std.mem.readInt(u16, meta_buf[4..6], .little);
+            const kind: lib.Memory.Slot.Kind = @fromBackingInt(raw);
+
+            const slot = mem.alloc(kind, @divCeil(len + 16, lib.Memory.PAGE_SIZE)) catch {
                 uart.writer.writeInt(u32, 0, .little) catch unreachable;
                 uart.writer.flush() catch unreachable;
 
@@ -321,9 +329,10 @@ fn processUpdate(mem: *lib.Memory) void {
 
             uart.writer.writeAll("OK") catch unreachable;
             uart.writer.flush() catch unreachable;
-            rx_state = .done;
+
+            uart.recv(&rx_byte, false);
+            rx_state = .sync_aa;
         },
-        .done => {},
     }
 }
 

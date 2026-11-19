@@ -1,5 +1,9 @@
 const std = @import("std");
 const parser = @import("parser.zig");
+const arm = @import("arm.zig");
+const rv32 = @import("rv32.zig");
+
+pub const Arch = enum { arm, rv32 };
 
 const Emitter = struct {
     const Self = @This();
@@ -248,77 +252,6 @@ const Emitter = struct {
         e.print("{s} = 0x{x},\n", .{ value.name, value.value });
     }
 
-    fn emitInterrupts(e: *Self, interrupts: []const parser.Interrupt) !void {
-        var max: usize = 0;
-        e.line("pub const Interrupt = enum(u32) {");
-        for (interrupts) |interrupt| {
-            e.print("    {s} = {d},\n", .{ interrupt.name, interrupt.number });
-            max = interrupt.number;
-        }
-
-        e.print(
-            \\    _,
-            \\
-            \\    // enables the interrupt by writing to NVIC_ISER
-            \\    pub inline fn enable(self: Interrupt) void {{
-            \\        const val = @intFromEnum(self);
-            \\        const nvic: [*]volatile u32 = @ptrFromInt(0xE000E100);
-            \\        nvic[val / 32] = @as(u32, 1) << @intCast(val % 32);
-            \\    }}
-            \\
-            \\    // disables the interrupt by writing to NVIC_ICER
-            \\    pub inline fn disable(self: Interrupt) void {{
-            \\        const val = @intFromEnum(self);
-            \\        const nvic: [*]volatile u32 = @ptrFromInt(0xE000E180);
-            \\        nvic[val / 32] = @as(u32, 1) << @intCast(val % 32);
-            \\    }}
-            \\}};
-            \\
-            \\pub const ExceptionHandler = *const fn () callconv(.c) noreturn;
-            \\pub const InterruptHandler = *const fn () callconv(.c) void;
-            \\
-            \\fn unhandledException() callconv(.c) noreturn {{
-            \\    asm volatile("bkpt #0" ::: .{{ .memory = true }});
-            \\    while (true) asm volatile("wfi" ::: .{{ .memory = true }});
-            \\}}
-            \\
-            \\fn unhandledInterrupt() callconv(.c) void {{
-            \\    asm volatile("bkpt #0" ::: .{{ .memory = true }});
-            \\    while (true) asm volatile("wfi" ::: .{{ .memory = true }});
-            \\}}
-            \\
-            \\pub const VectorTable = extern struct {{
-            \\    sp: *const anyopaque,
-            \\    reset: ExceptionHandler,
-            \\    nmi: ExceptionHandler = unhandledException,
-            \\    hardFault: ExceptionHandler = unhandledException,
-            \\    memManage: ExceptionHandler = unhandledException,
-            \\    busFault: ExceptionHandler = unhandledException,
-            \\    usageFault: ExceptionHandler = unhandledException,
-            \\    secureFault: ExceptionHandler = unhandledException,
-            \\    ___e08: u32 = 0,
-            \\    ___e09: u32 = 0,
-            \\    ___e10: u32 = 0,
-            \\    svCall: ExceptionHandler = unhandledException,
-            \\    debugMonitor: ExceptionHandler = unhandledException,
-            \\    ___e13: u32 = 0,
-            \\    pendSV: ExceptionHandler = unhandledException,
-            \\    sysTick: ExceptionHandler = unhandledException,
-            \\
-            \\    irq: [{0d}]InterruptHandler = blk: {{
-            \\        var arr: [{0d}]InterruptHandler = undefined;
-            \\        for (0..{0d}) |i| arr[i] = &unhandledInterrupt;
-            \\        break :blk arr;
-            \\    }},
-            \\
-            \\    pub inline fn setInterrupt(self: *VectorTable, int: Interrupt, handler: InterruptHandler) void {{
-            \\        self.irq[@intFromEnum(int)] = handler;
-            \\    }}
-            \\}};
-            \\
-        , .{max + 1});
-    }
-
     fn emitDescription(e: *Self, desc: []const u8) void {
         if (desc.len == 0) return;
 
@@ -418,12 +351,20 @@ const Emitter = struct {
     }
 };
 
-pub fn emit(w: *std.Io.Writer, peripherals: []const parser.Peripheral, interrupts: []const parser.Interrupt) !void {
+pub fn emit(
+    w: *std.Io.Writer,
+    arch: Arch,
+    peripherals: []const parser.Peripheral,
+    interrupts: []const parser.Interrupt,
+) !void {
     var emitter = Emitter{ .w = w };
     for (peripherals) |*p| try emitter.definePeripheral(p);
     for (peripherals) |*p| try emitter.declarePeripheral(p);
 
-    try emitter.emitInterrupts(interrupts);
+    switch (arch) {
+        .arm => try arm.emitInterrupts(w, interrupts),
+        .rv32 => try rv32.emitInterrupts(w, interrupts),
+    }
 
     try emitter.emitLayoutTests(peripherals);
 }

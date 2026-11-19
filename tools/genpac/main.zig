@@ -9,6 +9,8 @@ pub fn main(init: std.process.Init) !void {
 
     _ = args.skip();
 
+    const arch_str = args.next() orelse return error.NoArch;
+    const arch = std.meta.stringToEnum(emitter.Arch, arch_str) orelse return error.InvalidArch;
     const in = args.next() orelse return error.NoInput;
     const out = args.next() orelse return error.NoOutput;
 
@@ -37,6 +39,6 @@ pub fn main(init: std.process.Init) !void {
     var outw = outf.writer(init.io, &buffer);
     const w = &outw.interface;
 
-    try emitter.emit(w, peripherals, interrupts);
+    try emitter.emit(w, arch, peripherals, interrupts);
     try w.flush();
 }

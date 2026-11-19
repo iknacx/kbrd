@@ -4,4 +4,4 @@ REGION_ALIAS("REGION_RAM", RAM0)
 REGION_ALIAS("REGION_DMA", RAM0)
 
 /* relative to project root */
-INCLUDE "vendor/common/sections.ld"
+INCLUDE "vendor/common/sections_arm.ld"

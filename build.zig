@@ -18,6 +18,13 @@ const Core = enum {
     application,
     flpr,
 
+    fn arch(self: Core) []const u8 {
+        return switch (self) {
+            .application => "arm",
+            .flpr => "rv32",
+        };
+    }
+
     fn resolvedTarget(self: Core, b: *std.Build) std.Build.ResolvedTarget {
         return switch (self) {
             .application => b.resolveTargetQuery(.{
@@ -51,6 +58,7 @@ fn makeCoreEnv(
     optimize: std.builtin.OptimizeMode,
 ) CoreEnv {
     const command = b.addRunArtifact(genpac);
+    command.addArg(core.arch());
     command.addFileArg(b.path(b.fmt("vendor/{s}/{t}.svd", .{ t.dir(), core })));
     const pac_src = command.addOutputFileArg(b.fmt("pac_{t}_{t}.zig", .{ t, core }));
 
@@ -124,6 +132,12 @@ pub fn build(b: *std.Build) void {
             .root_source_file = b.path("tools/flasher/main.zig"),
             .target = host,
             .optimize = optimize,
+
+            .imports = &.{.{ .name = "Memory", .module = b.createModule(.{
+                .root_source_file = b.path("lib/Memory.zig"),
+                .target = host,
+                .optimize = optimize,
+            }) }},
         }),
     });
 
@@ -136,20 +150,11 @@ pub fn build(b: *std.Build) void {
 
     for (std.meta.tags(Target)) |t| {
         const app_env = makeCoreEnv(b, genpac, t, .application, app_target, fw_optimize);
-        _ = makeCoreEnv(b, genpac, t, .flpr, flpr_target, fw_optimize);
+        const flpr_env = makeCoreEnv(b, genpac, t, .flpr, flpr_target, fw_optimize);
 
-        const wf = b.addWriteFiles();
-        const boot_ld = wf.add("boot.ld", b.fmt(
-            \\INCLUDE "vendor/{s}/memory.ld"
-            \\INCLUDE "vendor/common/boot.ld"
-        , .{t.dir()}));
-
-        const app_ld = wf.add("app.ld", b.fmt(
-            \\INCLUDE "vendor/{s}/memory.ld"
-            \\INCLUDE "vendor/common/app.ld"
-        , .{t.dir()}));
-
-        addFirmware(b, "boot", "boot/main.zig", t, &app_env, boot_ld, false);
-        addFirmware(b, "kbd", "src/main.zig", t, &app_env, app_ld, true);
+        const dir = t.dir();
+        addFirmware(b, "boot", "boot/main.zig", t, &app_env, b.path(b.fmt("vendor/{s}/boot.ld", .{dir})), false);
+        addFirmware(b, "kbd", "src/main.zig", t, &app_env, b.path(b.fmt("vendor/{s}/app.ld", .{dir})), true);
+        addFirmware(b, "flpr", "src/flpr.zig", t, &flpr_env, b.path(b.fmt("vendor/{s}/flpr.ld", .{dir})), true);
     }
 }

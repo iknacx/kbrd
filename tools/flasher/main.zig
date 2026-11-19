@@ -1,4 +1,5 @@
 const std = @import("std");
+const Memory = @import("Memory");
 const patcher = @import("patcher.zig");
 
 pub fn main(init: std.process.Init) !void {
@@ -67,6 +68,13 @@ fn flashSerial(init: std.process.Init, device: []const u8, path: []const u8) !vo
     const raw = try std.Io.Dir.cwd().readFileAlloc(init.io, path, init.gpa, .unlimited);
     defer init.gpa.free(raw);
 
+    const arch = try patcher.elfArch(raw);
+
+    const kind: Memory.Slot.Kind = switch (arch) {
+        .arm => .code,
+        .rv32 => .flpr,
+    };
+
     const payload_len = try patcher.flatSize(raw);
 
     const serial = try std.Io.Dir.openFileAbsolute(init.io, device, .{ .mode = .read_write });
@@ -83,15 +91,16 @@ fn flashSerial(init: std.process.Init, device: []const u8, path: []const u8) !vo
 
     try writer.writeAll(&.{ 0xAA, 0x55 });
     try writer.writeInt(u32, payload_len, .little);
+    try writer.writeInt(u16, @backingInt(kind), .little);
     try writer.flush();
 
     const addr = try reader.takeInt(u32, .little);
     if (addr == 0) return error.SlotAllocFailed;
-    std.log.info("Slot address: 0x{x}, patching ELF..", .{addr});
+    std.log.info("Slot({t}) address: 0x{x}, patching ELF..", .{ kind, addr });
 
     const patched = try patcher.patchElf(init.gpa, raw, addr);
     defer init.gpa.free(patched);
-    std.log.info("ELF patched successfully, flashing..", .{});
+    std.log.info("ELF patched successfully, flashing 0x{x} bytes..", .{payload_len});
 
     const crc = std.hash.Crc32.hash(patched);
 

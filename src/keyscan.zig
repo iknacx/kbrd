@@ -224,7 +224,7 @@ pub export fn _start() noreturn {
     }
 }
 
-pub fn saadcHandler() callconv(.c) void {
+pub fn saadcHandler() callconv(pac.interrupt) void {
     const saadc = pac.saadc_s;
     saadc.events_end.write(.{ .events_end = .not_generated });
 
@@ -232,7 +232,7 @@ pub fn saadcHandler() callconv(.c) void {
     @atomicStore(bool, &process_keys, true, .release);
 }
 
-pub fn gpiote30Handler() callconv(.c) void {
+pub fn gpiote30Handler() callconv(pac.interrupt) void {
     const gpiote = pac.gpiote30_s;
     gpiote.events_in[0].write(.{ .events_in = .not_generated });
 
