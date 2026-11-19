@@ -36,70 +36,66 @@ const Core = enum {
     }
 };
 
-const LinkerKind = enum { boot, app };
-
-const App = struct {
-    name: []const u8,
-    root: []const u8,
-    core: Core = .application,
-    linker: LinkerKind = .app,
-    target: ?Target = null,
-    imports: []const std.Build.Module.Import = &.{},
-};
-
-const BuildOpts = struct {
+const CoreEnv = struct {
     target: std.Build.ResolvedTarget,
     optimize: std.builtin.OptimizeMode,
+    imports: [2]std.Build.Module.Import,
 };
 
-fn generatePAC(
+fn makeCoreEnv(
     b: *std.Build,
-    generator: *std.Build.Step.Compile,
-    opts: BuildOpts,
+    genpac: *std.Build.Step.Compile,
     t: Target,
     core: Core,
-) *std.Build.Module {
-    const svd_path = b.fmt("vendor/{s}/{t}.svd", .{ t.dir(), core });
-    const command = b.addRunArtifact(generator);
-    command.addFileArg(b.path(svd_path));
-    const output = command.addOutputFileArg(b.fmt("pac_{t}_{t}.zig", .{ t, core }));
+    target: std.Build.ResolvedTarget,
+    optimize: std.builtin.OptimizeMode,
+) CoreEnv {
+    const command = b.addRunArtifact(genpac);
+    command.addFileArg(b.path(b.fmt("vendor/{s}/{t}.svd", .{ t.dir(), core })));
+    const pac_src = command.addOutputFileArg(b.fmt("pac_{t}_{t}.zig", .{ t, core }));
 
-    return b.addModule(b.fmt("{t}_{t}", .{ t, core }), .{
-        .root_source_file = output,
-        .target = opts.target,
-        .optimize = opts.optimize,
+    const pac = b.createModule(.{
+        .root_source_file = pac_src,
+        .target = target,
+        .optimize = optimize,
     });
+
+    const lib = b.createModule(.{
+        .root_source_file = b.path("lib/root.zig"),
+        .imports = &.{.{ .name = "pac", .module = pac }},
+    });
+
+    return .{
+        .target = target,
+        .optimize = optimize,
+        .imports = .{
+            .{ .name = "pac", .module = pac },
+            .{ .name = "lib", .module = lib },
+        },
+    };
 }
 
 fn addFirmware(
     b: *std.Build,
-    app: App,
+    name: []const u8,
+    root: []const u8,
     t: Target,
-    opts: BuildOpts,
+    env: *const CoreEnv,
     linker_script: std.Build.LazyPath,
-    base_imports: []const std.Build.Module.Import,
+    emit_relocs: bool,
 ) void {
     const exe = b.addExecutable(.{
-        .name = b.fmt("{s}_{t}", .{ app.name, t }),
+        .name = b.fmt("{s}_{t}", .{ name, t }),
         .root_module = b.createModule(.{
-            .root_source_file = b.path(app.root),
-            .target = opts.target,
-            .optimize = opts.optimize,
-            .strip = if (app.linker == .app) false else null,
-            .imports = base_imports,
+            .root_source_file = b.path(root),
+            .target = env.target,
+            .optimize = env.optimize,
+            .strip = if (emit_relocs) false else null,
+            .imports = &env.imports,
         }),
     });
 
-    if (app.linker == .app) exe.link_emit_relocs = true;
-
-    for (app.imports) |imp| exe.root_module.addImport(imp.name, imp.module);
-
-    const bin = b.addObjCopy(exe.getEmittedBin(), .{ .format = .binary });
-
-    b.getInstallStep().dependOn(&b.addInstallBinFile(
-        bin.getOutput(),
-        b.fmt("{s}_{t}.bin", .{ app.name, t }),
-    ).step);
+    if (emit_relocs) exe.link_emit_relocs = true;
 
     exe.setLinkerScript(linker_script);
     b.installArtifact(exe);
@@ -107,20 +103,12 @@ fn addFirmware(
 
 pub fn build(b: *std.Build) void {
     const optimize = b.standardOptimizeOption(.{});
-
+    const fw_optimize: std.builtin.OptimizeMode = if (optimize == .small) .small else .safe;
     const host = b.standardTargetOptions(.{});
 
-    const app_opts: BuildOpts = .{
-        .target = Core.application.resolvedTarget(b),
-        .optimize = if (optimize == .small) .small else .safe,
-    };
+    const app_target = Core.resolvedTarget(.application, b);
+    const flpr_target = Core.resolvedTarget(.flpr, b);
 
-    const flpr_opts: BuildOpts = .{
-        .target = Core.flpr.resolvedTarget(b),
-        .optimize = if (optimize == .small) .small else .safe,
-    };
-
-    // Tools
     const genpac = b.addExecutable(.{
         .name = "genpac",
         .root_module = b.createModule(.{
@@ -147,15 +135,8 @@ pub fn build(b: *std.Build) void {
     b.installArtifact(flasher);
 
     for (std.meta.tags(Target)) |t| {
-        const pac_app = generatePAC(b, genpac, app_opts, t, .application);
-        const pac_flpr = generatePAC(b, genpac, flpr_opts, t, .flpr);
-
-        const driver_module = b.createModule(.{
-            .root_source_file = b.path("src/driver/root.zig"),
-            .imports = &.{
-                .{ .name = "pac", .module = pac_app },
-            },
-        });
+        const app_env = makeCoreEnv(b, genpac, t, .application, app_target, fw_optimize);
+        _ = makeCoreEnv(b, genpac, t, .flpr, flpr_target, fw_optimize);
 
         const wf = b.addWriteFiles();
         const boot_ld = wf.add("boot.ld", b.fmt(
@@ -168,40 +149,7 @@ pub fn build(b: *std.Build) void {
             \\INCLUDE "vendor/common/app.ld"
         , .{t.dir()}));
 
-        const app_imports: []const std.Build.Module.Import = &.{
-            .{ .name = "pac", .module = pac_app },
-            .{ .name = "driver", .module = driver_module },
-        };
-
-        const flpr_imports: []const std.Build.Module.Import = &.{
-            .{ .name = "pac", .module = pac_flpr },
-            .{ .name = "driver", .module = driver_module },
-        };
-
-        const apps = [_]App{
-            .{ .name = "boot", .root = "src/boot/main.zig", .linker = .boot },
-            .{ .name = "kbd", .root = "src/kbd/main.zig" },
-        };
-
-        for (apps) |app| {
-            if (app.target) |only| if (only != t) continue;
-
-            if (app.core == .flpr) {
-                const fail = b.addFail("FLPR core not available yet");
-                b.getInstallStep().dependOn(&fail.step);
-                return;
-            }
-
-            const core_opts, const base_imports = switch (app.core) {
-                .application => .{ app_opts, app_imports },
-                .flpr => .{ flpr_opts, flpr_imports },
-            };
-
-            const ld = switch (app.linker) {
-                .boot => boot_ld,
-                .app => app_ld,
-            };
-            addFirmware(b, app, t, core_opts, ld, base_imports);
-        }
+        addFirmware(b, "boot", "boot/main.zig", t, &app_env, boot_ld, false);
+        addFirmware(b, "kbd", "src/main.zig", t, &app_env, app_ld, true);
     }
 }
