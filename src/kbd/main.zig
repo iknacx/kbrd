@@ -52,7 +52,7 @@ pub fn main() !void {
 
     try uart.writer.print("\r\nKBD v0.0.1 - Main Firmware", .{});
     try uart.writer.print("\r\nSend the payload or type help", .{});
-    try uart.writer.print("\r\nTesting flasher", .{});
+    try uart.writer.print("\r\nTesting flasher in another slot", .{});
     try uart.writer.print("\r\n>", .{});
     try uart.writer.flush();
 

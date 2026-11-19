@@ -57,7 +57,7 @@ fn setupSerial(handle: std.Io.File.Handle, speed: std.posix.speed_t) !void {
     state.cflag = @fromBackingInt(cflag);
 
     state.cc[@backingInt(std.os.linux.V.MIN)] = 0;
-    state.cc[@backingInt(std.os.linux.V.TIME)] = 10;
+    state.cc[@backingInt(std.os.linux.V.TIME)] = 100;
 
     try std.posix.tcsetattr(handle, .FLUSH, state);
     _ = std.os.linux.ioctl(handle, std.os.linux.T.CFLSH, 2); // TCIOFLUSH
@@ -93,8 +93,12 @@ fn flashSerial(init: std.process.Init, device: []const u8, path: []const u8) !vo
     defer init.gpa.free(patched);
     std.log.info("ELF patched successfully, flashing..", .{});
 
+    const crc = std.hash.Crc32.hash(patched);
+
     try writer.writeAll(patched);
+    try writer.writeInt(u32, crc, .little);
     try writer.flush();
+    while (std.os.linux.errno(std.os.linux.tcdrain(serial.handle)) == .INTR) {}
 
     const ack = try reader.take(2);
     if (!std.mem.eql(u8, ack, "OK")) return error.PayloadACKFailed;

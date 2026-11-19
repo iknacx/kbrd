@@ -1,12 +1,10 @@
 // kbd bootloader
 // * how to flash
 //
-// in openocd:
-// > reset halt
-// > mww 0x5004B500 1               (enable writable rram)
-// > load_image zig-out/bin/boot    (write boot to rram)
-// > mww 0x5004B500 0               (disable writable rram)
-// > reset run
+// in gdb:
+// > mon reset halt
+// > mon nrf54l_load zig-out/bin/boot_l15
+// > mon reset run
 
 const std = @import("std");
 const pac = @import("pac");
@@ -69,10 +67,11 @@ var led_on = true;
 var rx_done = false;
 var button_pressed = false;
 
-const RxState = enum { sync_aa, sync_55, size, payload, done };
+const RxState = enum { sync_aa, sync_55, size, payload, crc_check, done };
 
 var uart = driver.Uart{};
 var rx_byte: [1]u8 align(4) = undefined;
+var crc_buf: [4]u8 align(4) = undefined;
 var size_buf: [4]u8 align(4) = undefined;
 var rx_state: RxState = .sync_aa;
 
@@ -98,6 +97,10 @@ pub export fn _start() noreturn {
     const start = @intFromPtr(&__code_end);
     const limit = @intFromPtr(&__code_limit);
     const mem = driver.Memory.init(start, limit - start);
+    const nvm: driver.Nvm = .{
+        .min_addr = @intFromPtr(mem.mem.ptr),
+        .max_addr = @intFromPtr(mem.mem.ptr) + mem.mem.len,
+    };
 
     const p0 = pac.p0_s;
     const p2 = pac.p2_s;
@@ -147,6 +150,8 @@ pub export fn _start() noreturn {
     pac.Interrupt.enable(.serial21);
 
     var slot: driver.Memory.Slot = undefined;
+    var payload_len: u32 = 0;
+    var app_base: u32 = 0;
 
     uart.recv(&rx_byte, false);
     while (true) {
@@ -157,7 +162,12 @@ pub export fn _start() noreturn {
         }
         asm volatile ("cpsie i" ::: .{ .memory = true });
 
-        if (@atomicLoad(bool, &button_pressed, .acquire)) break;
+        if (@cmpxchgStrong(bool, &button_pressed, true, false, .acq_rel, .acquire) == null) {
+            if (mem.find(.code, 0)) |found| {
+                app_base = @intFromPtr(found.data.ptr);
+                break;
+            }
+        }
         if (@cmpxchgStrong(bool, &rx_done, true, false, .acq_rel, .acquire) == null) {
             uarte.errorsrc.write(.{ .overrun = true, .parity = true, .framing = true, .@"break" = true });
 
@@ -176,29 +186,61 @@ pub export fn _start() noreturn {
                     }
                 },
                 .size => {
-                    const len = std.mem.readInt(u32, &size_buf, .little);
-                    if (len == 0 or len > 0xFFFF) {
+                    payload_len = std.mem.readInt(u32, &size_buf, .little);
+                    if (payload_len == 0 or payload_len > 0xFFFF) {
                         rx_state = .sync_aa;
                         uart.recv(&rx_byte, false);
                         continue;
                     }
 
-                    slot = mem.alloc(.code, @divCeil(len + 16, driver.Memory.PAGE_SIZE)) catch {
-                        @trap();
+                    slot = mem.alloc(.code, @divCeil(payload_len + 16, driver.Memory.PAGE_SIZE)) catch {
+                        uart.writer.writeInt(u32, 0, .little) catch unreachable;
+                        uart.writer.flush() catch unreachable;
+
+                        rx_state = .sync_aa;
+                        uart.recv(&rx_byte, false);
+                        continue;
                     };
 
                     rx_state = .payload;
                     const ram: [*]u8 = @ptrFromInt(0x2000_0000);
-                    uart.recv(ram[0..len], false);
+                    uart.recv(ram[0..payload_len], false);
 
                     uart.writer.writeInt(u32, @intFromPtr(slot.data.ptr), .little) catch unreachable;
                     uart.writer.flush() catch unreachable;
                 },
                 .payload => {
-                    // TODO: add CRC check
-                    rx_state = .done;
+                    uart.recv(&crc_buf, false);
+                    rx_state = .crc_check;
+                },
+
+                .crc_check => {
+                    const flasher_crc = std.mem.readInt(u32, &crc_buf, .little);
+
+                    const ram: [*]const u8 = @ptrFromInt(0x2000_0000);
+                    const ram_crc = std.hash.Crc32.hash(ram[0..payload_len]);
+
+                    const committed = blk: {
+                        if (flasher_crc != ram_crc) break :blk false;
+                        if (payload_len > slot.data.len) break :blk false;
+                        nvm.write(@intFromPtr(slot.data.ptr), ram[0..payload_len]) catch break :blk false;
+                        if (std.hash.Crc32.hash(slot.data[0..payload_len]) != flasher_crc) break :blk false;
+                        slot.commitWith(nvm) catch break :blk false;
+                        break :blk true;
+                    };
+
+                    if (!committed) {
+                        uart.writer.writeAll("ER") catch unreachable;
+                        uart.writer.flush() catch unreachable;
+
+                        rx_state = .sync_aa;
+                        uart.recv(&rx_byte, false);
+                        continue;
+                    }
+
                     uart.writer.writeAll("OK") catch unreachable;
                     uart.writer.flush() catch unreachable;
+                    rx_state = .done;
                 },
                 .done => {},
             }
@@ -234,9 +276,9 @@ pub export fn _start() noreturn {
     // disable all interrupts (is it still needed)
     asm volatile ("cpsid i" ::: .{ .memory = true });
 
-    const scb_vtor: *volatile u32 = @ptrFromInt(0xE000ED08);
-    const app_base: u32 = 0x20000000;
+    driver.Nvm.invalidateCache();
 
+    const scb_vtor: *volatile u32 = @ptrFromInt(0xE000ED08);
     scb_vtor.* = app_base;
 
     const app_stack: *const volatile u32 = @ptrFromInt(app_base);

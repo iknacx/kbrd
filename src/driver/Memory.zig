@@ -53,15 +53,35 @@ pub const Slot = struct {
         };
     }
 
-    /// copy the stagged footer to RRAM
-    /// this should be called after the payload has been fully written
-    pub fn commit(slot: *Slot) !void {
-        if (slot.staged) |staged|
-            slot.footer.* = staged
-        else
-            return error.AlreadyCommitted;
+    /// Returns true if the footer magic is valid and the CRC-32 of `data` matches `footer.chksum`.
+    pub fn check(slot: Slot) bool {
+        return slot.footer.magic == Footer.MAGIC and
+            slot.footer.chksum == std.hash.Crc32.hash(slot.data);
+    }
 
-        slot.staged = null;
+    /// Computes the payload CRC-32, writes the staged footer directly, and verifies the slot.
+    /// Intended for RAM/host-test buffers; NVM callers must use `commitWith`.
+    pub fn commit(slot: *Slot) !void {
+        const RamWriter = struct {
+            fn write(_: @This(), dst_addr: usize, src: []const u8) !void {
+                const dst: [*]u8 = @ptrFromInt(dst_addr);
+                @memcpy(dst[0..src.len], src);
+            }
+        };
+        return slot.commitWith(RamWriter{});
+    }
+
+    /// Computes the payload CRC-32, writes the staged footer via `writer`, and verifies the slot.
+    pub fn commitWith(slot: *Slot, writer: anytype) !void {
+        if (slot.staged) |staged| {
+            var final = staged;
+            final.chksum = std.hash.Crc32.hash(slot.data);
+            try writer.write(@intFromPtr(slot.footer), std.mem.asBytes(&final));
+            slot.staged = null;
+            if (!slot.check()) return error.CorruptSlot;
+        } else {
+            return error.AlreadyCommitted;
+        }
     }
 
     pub fn format(self: Slot, writer: *std.Io.Writer) std.Io.Writer.Error!void {
@@ -91,7 +111,7 @@ const Footer = bitpack struct(u128) {
     // tells how long the slot's logical payload is in hardware pages
     length: u32 = 1,
 
-    // TODO: implement crc checksum
+    // CRC-32/ISO-HDLC over `slot.data`.
     chksum: u32 = 0,
 };
 
@@ -144,12 +164,18 @@ pub fn find(self: Memory, kind: Slot.Kind, start_page: usize) ?Slot {
         const idx = self.getIndex(offset);
         const footer: *Footer = @ptrCast(@alignCast(&self.mem[idx]));
 
-        if (footer.magic != Footer.MAGIC) {
+        if (footer.magic != Footer.MAGIC or footer.length == 0 or offset + footer.length > self.pages) {
             length = 1;
             continue;
         } else length = footer.length;
 
         if (footer.kind != kind) continue;
+
+        const slot = Slot.load(footer);
+        if (!slot.check()) {
+            length = 1;
+            continue;
+        }
 
         if (last) |l| {
             const diff = footer.index -% l.index;
@@ -649,4 +675,35 @@ test "full emulation + update rollback" {
         const read_call = call.data[0..call_payload2.len];
         try testing.expectEqualStrings(call_payload2, read_call);
     }
+}
+
+test "corrupted payload CRC rejects latest slot and falls back to previous" {
+    var raw: [10 * PAGE_SIZE]u8 align(PAGE_SIZE) = undefined;
+    @memset(&raw, 0xFF);
+
+    const p1 = "valid firmware v1";
+    const p2 = "corrupted firmware v2";
+
+    {
+        const mem = Memory.init(@intFromPtr(&raw), raw.len);
+
+        var s1 = try mem.alloc(.code, 2);
+        @memcpy(s1.data[0..p1.len], p1);
+        try s1.commit();
+        try testing.expect(s1.check());
+
+        var s2 = try mem.alloc(.code, 2);
+        @memcpy(s2.data[0..p2.len], p2);
+        try s2.commit();
+        try testing.expect(s2.check());
+
+        // Flip a single bit in the latest slot's payload after commit.
+        s2.data[0] ^= 0x01;
+        try testing.expect(!s2.check());
+    }
+
+    const mem = Memory.init(@intFromPtr(&raw), raw.len);
+    const found = mem.find(.code, 0).?;
+    try testing.expectEqual(@as(usize, 0), mem.getOffset(found));
+    try testing.expectEqualStrings(p1, found.data[0..p1.len]);
 }
