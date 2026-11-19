@@ -26,6 +26,9 @@ SECTIONS
     __data_size = SIZEOF(.data);
     __data_load_start = LOADADDR(.data);
 
+    __code_end = LOADADDR(.data) + SIZEOF(.data);
+    __code_limit = ORIGIN(REGION_CODE) + LENGTH(REGION_CODE);
+
     .bss (NOLOAD) : ALIGN(4) {
         __bss_start = .;
         *(.bss .bss.*)

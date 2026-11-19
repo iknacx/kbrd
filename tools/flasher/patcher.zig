@@ -240,39 +240,73 @@ fn patchArmRelocSection(
     }
 }
 
-/// Patches a static ELF32 executable linked at `LINK_BASE` (`0x1000_0000`) for execution
-/// at `slot_addr` and returns the contiguous flat binary payload covering all `XIP` `PT_LOAD` segments.
-pub fn patchElf(gpa: std.mem.Allocator, elf_bytes: []const u8, slot_addr: u32) ![]u8 {
+const LoadBounds = struct {
+    min_paddr: u32,
+    max_paddr: u32,
+};
+
+fn readElfHeader(elf_bytes: []const u8) !std.elf.Header {
     var hr = std.Io.Reader.fixed(elf_bytes);
     const header = try std.elf.Header.read(&hr);
 
     if (header.is_64 or header.endian != .little) return error.UnsupportedElfFormat;
     if (header.type != .EXEC) return error.UnsupportedElfType;
     if (header.machine != .ARM) return error.UnsupportedArchitecture;
+    return header;
+}
+
+fn scanLoadSegments(
+    gpa: ?std.mem.Allocator,
+    elf_bytes: []const u8,
+    header: std.elf.Header,
+    segs_out: ?*std.ArrayList(LoadSeg),
+) !LoadBounds {
+    if (header.phoff > elf_bytes.len) return error.UnexpectedEof;
+    var pr = std.Io.Reader.fixed(elf_bytes[@intCast(header.phoff)..]);
+
+    var min_paddr: u32 = std.math.maxInt(u32);
+    var max_paddr: u32 = 0;
+    var count: usize = 0;
+
+    for (0..header.phnum) |_| {
+        const p = try pr.takeStruct(std.elf.Elf32.Phdr, .little);
+        if (p.type != .LOAD or p.filesz == 0) continue;
+        if (!isInXip(p.paddr)) return error.UnexpectedLoadSegment;
+        if (p.offset + p.filesz > elf_bytes.len) return error.InvalidSegmentBounds;
+
+        if (segs_out) |segs| {
+            try segs.append(gpa.?, .{ .paddr = p.paddr, .offset = p.offset, .filesz = p.filesz });
+        }
+        min_paddr = @min(min_paddr, p.paddr);
+        max_paddr = @max(max_paddr, p.paddr + p.filesz);
+        count += 1;
+    }
+
+    if (count == 0 or min_paddr != LINK_BASE) return error.MissingXipSegments;
+    return .{ .min_paddr = min_paddr, .max_paddr = max_paddr };
+}
+
+/// Returns the flat binary payload size of a static ELF32 executable linked at `LINK_BASE`.
+pub fn flatSize(elf_bytes: []const u8) !u32 {
+    const header = try readElfHeader(elf_bytes);
+    const bounds = try scanLoadSegments(null, elf_bytes, header, null);
+    return bounds.max_paddr - bounds.min_paddr;
+}
+
+/// Patches a static ELF32 executable linked at `LINK_BASE` (`0x1000_0000`) for execution
+/// at `slot_addr` and returns the contiguous flat binary payload covering all `XIP` `PT_LOAD` segments.
+pub fn patchElf(gpa: std.mem.Allocator, elf_bytes: []const u8, slot_addr: u32) ![]u8 {
+    const header = try readElfHeader(elf_bytes);
 
     const shdrs = try readSectionStructs(std.elf.Elf32.Shdr, gpa, elf_bytes, @intCast(header.shoff), header.shnum);
     defer gpa.free(shdrs);
 
-    const phdrs = try readSectionStructs(std.elf.Elf32.Phdr, gpa, elf_bytes, @intCast(header.phoff), header.phnum);
-    defer gpa.free(phdrs);
-
     var segs: std.ArrayList(LoadSeg) = .empty;
     defer segs.deinit(gpa);
 
-    var min_paddr: u32 = std.math.maxInt(u32);
-    var max_paddr: u32 = 0;
-
-    for (phdrs) |p| {
-        if (p.type != .LOAD or p.filesz == 0) continue;
-        if (!isInXip(p.paddr)) return error.UnexpectedLoadSegment;
-
-        if (p.offset + p.filesz > elf_bytes.len) return error.InvalidSegmentBounds;
-        try segs.append(gpa, .{ .paddr = p.paddr, .offset = p.offset, .filesz = p.filesz });
-        min_paddr = @min(min_paddr, p.paddr);
-        max_paddr = @max(max_paddr, p.paddr + p.filesz);
-    }
-
-    if (segs.items.len == 0 or min_paddr != LINK_BASE) return error.MissingXipSegments;
+    const bounds = try scanLoadSegments(gpa, elf_bytes, header, &segs);
+    const min_paddr = bounds.min_paddr;
+    const max_paddr = bounds.max_paddr;
 
     const buf = try gpa.dupe(u8, elf_bytes);
     defer gpa.free(buf);

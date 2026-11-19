@@ -27,45 +27,20 @@ pub fn main(init: std.process.Init) !void {
     }
 
     const bin_path = args.next() orelse return usage();
-    const slot_arg = args.next();
-    try flashSerial(init, first, bin_path, slot_arg);
+    try flashSerial(init, first, bin_path);
 }
 
 fn usage() error{InvalidArgs} {
     std.log.err(
         \\usage:
         \\  flasher patch <elf> <slot_addr> <out.bin>
-        \\  flasher <device> <elf_or_bin> [slot_addr]
+        \\  flasher <device> <elf>
     , .{});
     return error.InvalidArgs;
 }
 
-fn flashSerial(init: std.process.Init, device: []const u8, path: []const u8, slot_arg: ?[]const u8) !void {
-    const raw = try std.Io.Dir.cwd().readFileAlloc(init.io, path, init.gpa, .unlimited);
-    defer init.gpa.free(raw);
-
-    var patched: ?[]u8 = null;
-    defer if (patched) |p| init.gpa.free(p);
-
-    const payload = if (raw.len >= 4 and std.mem.eql(u8, raw[0..4], std.elf.MAGIC)) blk: {
-        const addr_str = slot_arg orelse return error.MissingSlotAddress;
-        const slot_addr = try std.fmt.parseInt(u32, addr_str, 0);
-        patched = try patcher.patchElf(init.gpa, raw, slot_addr);
-        break :blk patched.?;
-    } else raw;
-
-    const serial = try std.Io.Dir.openFileAbsolute(init.io, device, .{ .mode = .read_write });
-    defer serial.close(init.io);
-
-    var rbuf: [1024]u8 = undefined;
-    var __r = serial.readerStreaming(init.io, &rbuf);
-    const reader = &__r.interface;
-
-    var wbuf: [1024]u8 = undefined;
-    var __w = serial.writerStreaming(init.io, &wbuf);
-    const writer = &__w.interface;
-
-    var state = try std.posix.tcgetattr(serial.handle);
+fn setupSerial(handle: std.Io.File.Handle, speed: std.posix.speed_t) !void {
+    var state = try std.posix.tcgetattr(handle);
     state.iflag = .{};
     state.oflag = .{};
     state.lflag = .{};
@@ -78,25 +53,50 @@ fn flashSerial(init: std.process.Init, device: []const u8, path: []const u8, slo
     state.cflag.CRTSCTS = false;
 
     var cflag: u32 = @backingInt(state.cflag);
-    cflag = (cflag & ~@as(u32, 0x100f)) | @backingInt(std.os.linux.speed_t.B115200);
+    cflag = (cflag & ~@as(u32, 0x100f)) | @backingInt(speed);
     state.cflag = @fromBackingInt(cflag);
 
     state.cc[@backingInt(std.os.linux.V.MIN)] = 0;
     state.cc[@backingInt(std.os.linux.V.TIME)] = 10;
 
-    try std.posix.tcsetattr(serial.handle, .FLUSH, state);
-    _ = std.os.linux.ioctl(serial.handle, std.os.linux.T.CFLSH, 2); // TCIOFLUSH
+    try std.posix.tcsetattr(handle, .FLUSH, state);
+    _ = std.os.linux.ioctl(handle, std.os.linux.T.CFLSH, 2); // TCIOFLUSH
+}
+
+fn flashSerial(init: std.process.Init, device: []const u8, path: []const u8) !void {
+    const raw = try std.Io.Dir.cwd().readFileAlloc(init.io, path, init.gpa, .unlimited);
+    defer init.gpa.free(raw);
+
+    const payload_len = try patcher.flatSize(raw);
+
+    const serial = try std.Io.Dir.openFileAbsolute(init.io, device, .{ .mode = .read_write });
+    defer serial.close(init.io);
+    try setupSerial(serial.handle, .B115200);
+
+    var rbuf: [1024]u8 = undefined;
+    var __r = serial.readerStreaming(init.io, &rbuf);
+    const reader = &__r.interface;
+
+    var wbuf: [1024]u8 = undefined;
+    var __w = serial.writerStreaming(init.io, &wbuf);
+    const writer = &__w.interface;
 
     try writer.writeAll(&.{ 0xAA, 0x55 });
-    try writer.writeInt(u32, @intCast(payload.len), .little);
+    try writer.writeInt(u32, payload_len, .little);
     try writer.flush();
 
-    var ack = try reader.take(2);
-    if (!std.mem.eql(u8, ack, "OK")) return error.HeaderACKFailed;
+    const addr = try reader.takeInt(u32, .little);
+    if (addr == 0) return error.SlotAllocFailed;
+    std.log.info("Slot address: 0x{x}, patching ELF..", .{addr});
 
-    try writer.writeAll(payload);
+    const patched = try patcher.patchElf(init.gpa, raw, addr);
+    defer init.gpa.free(patched);
+    std.log.info("ELF patched successfully, flashing..", .{});
+
+    try writer.writeAll(patched);
     try writer.flush();
 
-    ack = try reader.take(2);
+    const ack = try reader.take(2);
     if (!std.mem.eql(u8, ack, "OK")) return error.PayloadACKFailed;
+    std.log.info("Flashing at 0x{x} finished", .{addr});
 }

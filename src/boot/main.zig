@@ -20,6 +20,9 @@ extern var __bss_start: u32;
 extern const __bss_size: u32;
 extern const __stack_start: anyopaque;
 
+extern const __code_end: u32;
+extern const __code_limit: u32;
+
 export const vector_table align(4) linksection(".vectors") = blk: {
     var vt = pac.VectorTable{
         .sp = &__stack_start,
@@ -63,6 +66,7 @@ fn enableDebugPort() void {
 }
 
 var led_on = true;
+var rx_done = false;
 var button_pressed = false;
 
 const RxState = enum { sync_aa, sync_55, size, payload, done };
@@ -90,6 +94,10 @@ pub export fn _start() noreturn {
     pac.clock_s.tasks_xostart.write(.{ .tasks_xostart = .trigger });
     while (pac.clock_s.events_xostarted.read().events_xostarted != .generated) {}
     pac.clock_s.events_xostarted.write(.{ .events_xostarted = .not_generated });
+
+    const start = @intFromPtr(&__code_end);
+    const limit = @intFromPtr(&__code_limit);
+    const mem = driver.Memory.init(start, limit - start);
 
     const p0 = pac.p0_s;
     const p2 = pac.p2_s;
@@ -134,12 +142,68 @@ pub export fn _start() noreturn {
     // UART SETUP
     uart.init(1, 9, 8);
 
-    pac.uarte21_s.intenset.write(.{ .dmarxend = .set });
+    const uarte = pac.uarte21_s;
+    uarte.intenset.write(.{ .dmarxend = .set });
     pac.Interrupt.enable(.serial21);
 
-    uart.recv(&rx_byte, false);
+    var slot: driver.Memory.Slot = undefined;
 
-    while (!button_pressed) asm volatile ("wfi" ::: .{ .memory = true });
+    uart.recv(&rx_byte, false);
+    while (true) {
+        // Temporarily delay interrupts so it doesn't trigger before `wfi`
+        asm volatile ("cpsid i" ::: .{ .memory = true });
+        if (!@atomicLoad(bool, &rx_done, .acquire) and !@atomicLoad(bool, &button_pressed, .acquire)) {
+            asm volatile ("wfi" ::: .{ .memory = true });
+        }
+        asm volatile ("cpsie i" ::: .{ .memory = true });
+
+        if (@atomicLoad(bool, &button_pressed, .acquire)) break;
+        if (@cmpxchgStrong(bool, &rx_done, true, false, .acq_rel, .acquire) == null) {
+            uarte.errorsrc.write(.{ .overrun = true, .parity = true, .framing = true, .@"break" = true });
+
+            switch (rx_state) {
+                .sync_aa => {
+                    if (rx_byte[0] == 0xAA) rx_state = .sync_55;
+                    uart.recv(&rx_byte, false);
+                },
+                .sync_55 => {
+                    if (rx_byte[0] == 0x55) {
+                        rx_state = .size;
+                        uart.recv(&size_buf, false);
+                    } else {
+                        if (rx_byte[0] != 0xAA) rx_state = .sync_aa;
+                        uart.recv(&rx_byte, false);
+                    }
+                },
+                .size => {
+                    const len = std.mem.readInt(u32, &size_buf, .little);
+                    if (len == 0 or len > 0xFFFF) {
+                        rx_state = .sync_aa;
+                        uart.recv(&rx_byte, false);
+                        continue;
+                    }
+
+                    slot = mem.alloc(.code, @divCeil(len + 16, driver.Memory.PAGE_SIZE)) catch {
+                        @trap();
+                    };
+
+                    rx_state = .payload;
+                    const ram: [*]u8 = @ptrFromInt(0x2000_0000);
+                    uart.recv(ram[0..len], false);
+
+                    uart.writer.writeInt(u32, @intFromPtr(slot.data.ptr), .little) catch unreachable;
+                    uart.writer.flush() catch unreachable;
+                },
+                .payload => {
+                    // TODO: add CRC check
+                    rx_state = .done;
+                    uart.writer.writeAll("OK") catch unreachable;
+                    uart.writer.flush() catch unreachable;
+                },
+                .done => {},
+            }
+        }
+    }
 
     pac.uarte21_s.intenclr.write(.{ .dmarxend = .clear });
     pac.Interrupt.disable(.serial21);
@@ -219,50 +283,14 @@ fn gpioteHandle() callconv(.c) void {
     // turn led off
     p2.outclr.write(.{ .pin0 = .clear });
 
-    button_pressed = true;
+    @atomicStore(bool, &button_pressed, true, .release);
 }
 
 fn uartHandle() callconv(.c) void {
     const uarte = pac.uarte21_s;
     uarte.events_dma.rx.end.write(.{ .end = .not_generated });
-    uarte.errorsrc.write(.{ .overrun = true, .parity = true, .framing = true, .@"break" = true });
 
-    switch (rx_state) {
-        .sync_aa => {
-            if (rx_byte[0] == 0xAA) rx_state = .sync_55;
-            uart.recv(&rx_byte, false);
-        },
-        .sync_55 => {
-            if (rx_byte[0] == 0x55) {
-                rx_state = .size;
-                uart.recv(&size_buf, false);
-            } else {
-                if (rx_byte[0] != 0xAA) rx_state = .sync_aa;
-                uart.recv(&rx_byte, false);
-            }
-        },
-        .size => {
-            const len = std.mem.readInt(u32, &size_buf, .little);
-            if (len == 0 or len > 0xFFFF) {
-                rx_state = .sync_aa;
-                uart.recv(&rx_byte, false);
-                return;
-            }
-
-            rx_state = .payload;
-            const ram: [*]u8 = @ptrFromInt(0x2000_0000);
-            uart.recv(ram[0..len], false);
-
-            uart.writer.writeAll("OK") catch unreachable;
-            uart.writer.flush() catch unreachable;
-        },
-        .payload => {
-            rx_state = .done;
-            uart.writer.writeAll("OK") catch unreachable;
-            uart.writer.flush() catch unreachable;
-        },
-        .done => {},
-    }
+    @atomicStore(bool, &rx_done, true, .release);
 }
 
 pub fn panic(_: []const u8, _: ?*@import("std").builtin.StackTrace, _: ?usize) noreturn {
