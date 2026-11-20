@@ -1,9 +1,9 @@
 const std = @import("std");
 const parser = @import("parser.zig");
-const arm = @import("arm.zig");
+const cm33 = @import("cm33.zig");
 const rv32 = @import("rv32.zig");
 
-pub const Arch = enum { arm, rv32 };
+pub const Arch = enum { cm33, rv32 };
 
 const Emitter = struct {
     const Self = @This();
@@ -362,7 +362,7 @@ pub fn emit(
     for (peripherals) |*p| try emitter.declarePeripheral(p);
 
     switch (arch) {
-        .arm => try arm.emitInterrupts(w, interrupts),
+        .cm33 => try cm33.emitInterrupts(w, interrupts),
         .rv32 => try rv32.emitInterrupts(w, interrupts),
     }
 

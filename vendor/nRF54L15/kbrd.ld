@@ -1,2 +1,2 @@
 INCLUDE "vendor/nRF54L15/memory.ld"
-INCLUDE "vendor/common/app.ld"
+INCLUDE "vendor/common/kbrd.ld"

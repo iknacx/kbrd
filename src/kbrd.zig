@@ -18,6 +18,7 @@ var uart: Uart = .{};
 
 pub export fn _start() noreturn {
     lib.startup.initMemory();
+    lib.startup.initHFXO();
 
     // enable interrupts
     asm volatile ("cpsie i" ::: .{ .memory = true });
@@ -27,14 +28,11 @@ pub export fn _start() noreturn {
 }
 
 pub fn main() !void {
-    lib.startup.initHFXO();
-
     // init uart in port 1, tx: 9, rx: 8
     uart.init(1, 9, 8);
 
-    try uart.writer.print("\r\nKBD v0.0.1 - Main Firmware", .{});
+    try uart.writer.print("\r\nKBRD v0.0.1 - Main Firmware", .{});
     try uart.writer.print("\r\nSend the payload or type help", .{});
-    try uart.writer.print("\r\nTesting flasher in another slot", .{});
     try uart.writer.print("\r\n>", .{});
     try uart.writer.flush();
 

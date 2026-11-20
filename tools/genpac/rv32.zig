@@ -28,12 +28,11 @@ pub fn emitInterrupts(w: *std.Io.Writer, interrupts: []const parser.Interrupt) !
         \\}};
         \\
         \\pub const interrupt: @import("std").lang.CallingConvention = .{{ .riscv32_interrupt = .{{ .mode = .machine }} }};
-        \\pub const exception: @import("std").lang.CallingConvention = .{{ .riscv32_interrupt = .{{ .mode = .machine }} }};
         \\
-        \\pub const ExceptionHandler = *const fn () callconv(exception) noreturn;
+        \\pub const ExceptionHandler = *const fn () callconv(interrupt) noreturn;
         \\pub const InterruptHandler = *const fn () callconv(interrupt) void;
         \\
-        \\fn unhandledException() callconv(exception) noreturn {{
+        \\fn unhandledException() callconv(interrupt) noreturn {{
         \\    asm volatile ("ebreak" ::: .{{ .memory = true }});
         \\    while (true) asm volatile ("wfi" ::: .{{ .memory = true }});
         \\}}
@@ -44,11 +43,8 @@ pub fn emitInterrupts(w: *std.Io.Writer, interrupts: []const parser.Interrupt) !
         \\}}
         \\
         \\pub const VectorTable = extern struct {{
-        \\    irq: [{0d}]InterruptHandler = blk: {{
-        \\        var arr: [{0d}]InterruptHandler = undefined;
-        \\        for (0..{0d}) |i| arr[i] = &unhandledInterrupt;
-        \\        break :blk arr;
-        \\    }},
+        \\    reserved: [16]InterruptHandler = @splat(&unhandledInterrupt),
+        \\    irq: [{0d}]InterruptHandler = @splat(&unhandledInterrupt),
         \\
         \\    pub inline fn setInterrupt(self: *VectorTable, int: Interrupt, handler: InterruptHandler) void {{
         \\        self.irq[@intFromEnum(int)] = handler;

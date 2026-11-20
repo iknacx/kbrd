@@ -28,12 +28,11 @@ pub fn emitInterrupts(w: *std.Io.Writer, interrupts: []const parser.Interrupt) !
         \\}};
         \\
         \\pub const interrupt: @import("std").lang.CallingConvention = .c;
-        \\pub const exception: @import("std").lang.CallingConvention = .c;
         \\
-        \\pub const ExceptionHandler = *const fn () callconv(exception) noreturn;
+        \\pub const ExceptionHandler = *const fn () callconv(interrupt) noreturn;
         \\pub const InterruptHandler = *const fn () callconv(interrupt) void;
         \\
-        \\fn unhandledException() callconv(exception) noreturn {{
+        \\fn unhandledException() callconv(interrupt) noreturn {{
         \\    asm volatile ("bkpt #0" ::: .{{ .memory = true }});
         \\    while (true) asm volatile ("wfi" ::: .{{ .memory = true }});
         \\}}

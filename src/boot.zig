@@ -199,7 +199,7 @@ pub export fn _start() noreturn {
     const app_stack: *const volatile u32 = @ptrFromInt(app_base);
     const app_reset: *const volatile u32 = @ptrFromInt(app_base + 4);
 
-    const app_handler: *const fn () callconv(pac.exception) noreturn = @ptrFromInt(app_reset.*);
+    const app_handler: *const fn () callconv(pac.interrupt) noreturn = @ptrFromInt(app_reset.*);
 
     asm volatile (
         \\dsb
