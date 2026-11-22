@@ -3,3 +3,14 @@ __pycache__/
 .zig-cache/
 zig-pkg/
 zig-out/
+
+# KiCad
+*.bak
+*.bck
+*-backups/
+~*.lck
+*.kicad_prl
+_autosave-*
+fp-info-cache
+.history/
+pcb/gerbers/
