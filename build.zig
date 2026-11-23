@@ -107,26 +107,33 @@ pub fn build(b: *std.Build) void {
         }),
     });
 
-    const flasher = b.addExecutable(.{
-        .name = "flasher",
+    const kctl = b.addExecutable(.{
+        .name = "kctl",
         .root_module = b.createModule(.{
-            .root_source_file = b.path("tools/flasher/main.zig"),
+            .root_source_file = b.path("tools/kctl/main.zig"),
             .target = host,
             .optimize = optimize,
-            .imports = &.{.{ .name = "Memory", .module = b.createModule(.{
-                .root_source_file = b.path("lib/Memory.zig"),
-                .target = host,
-                .optimize = optimize,
-            }) }},
+            .imports = &.{
+                .{ .name = "Memory", .module = b.createModule(.{
+                    .root_source_file = b.path("lib/Memory.zig"),
+                    .target = host,
+                    .optimize = optimize,
+                }) },
+                .{ .name = "bootprotocol", .module = b.createModule(.{
+                    .root_source_file = b.path("src/boot/protocol.zig"),
+                    .target = host,
+                    .optimize = optimize,
+                }) },
+            },
         }),
     });
 
-    const flash = b.addRunArtifact(flasher);
-    flash.addPassthruArgs();
-    flash.step.dependOn(b.getInstallStep());
-    b.step("flash", "run flasher").dependOn(&flash.step);
+    const run_kctl = b.addRunArtifact(kctl);
+    run_kctl.addPassthruArgs();
+    run_kctl.step.dependOn(b.getInstallStep());
+    b.step("kctl", "run kctl").dependOn(&run_kctl.step);
 
-    b.installArtifact(flasher);
+    b.installArtifact(kctl);
 
     for (std.meta.tags(Target)) |t| {
         const cm33 = coreImports(b, genpac, t, .cm33);
