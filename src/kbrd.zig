@@ -1,20 +1,22 @@
+const std = @import("std");
 const pac = @import("pac");
 const lib = @import("lib");
 
-const Uart = lib.Uart;
+const Uart21 = lib.uart.Uart(pac.uarte21_s, .serial21);
 
 extern const __stack_start: anyopaque;
 
 export const vector_table align(4) linksection(".vectors") = blk: {
-    const vt = pac.VectorTable{
+    var vt = pac.VectorTable{
         .sp = &__stack_start,
         .reset = &_start,
     };
 
+    vt.setInterrupt(.serial21, &Uart21.interrupt);
+    vt.setInterrupt(.gpiote30_0, &gpioteHandle);
+
     break :blk vt;
 };
-
-var uart: Uart = .{};
 
 pub export fn _start() noreturn {
     lib.startup.initMemory();
@@ -27,29 +29,75 @@ pub export fn _start() noreturn {
     while (true) asm volatile ("wfe");
 }
 
-pub fn main() !void {
-    // init uart in port 1, tx: 9, rx: 8
-    uart.init(1, 9, 8);
+var pressed: std.atomic.Value(bool) = .init(false);
 
-    try uart.writer.print("\r\nKBRD v0.0.1 - Main Firmware", .{});
-    try uart.writer.print("\r\nSend the payload or type help", .{});
-    try uart.writer.print("\r\n>", .{});
-    try uart.writer.flush();
+pub fn main() !void {
+    const p0 = pac.p0_s;
+
+    p0.pin_cnf[0].write(.{
+        .dir = .input,
+        .pull = .pullup,
+        .input = .connect,
+        .sense = .disabled,
+        .drive0 = .s0,
+        .drive1 = .h1,
+    });
+
+    const gpiote = pac.gpiote30_s;
+    gpiote.config[0].write(.{
+        .mode = .event,
+        .port = 0,
+        .psel = 0,
+        .polarity = .hi_to_lo,
+    });
+
+    pac.Interrupt.enable(.gpiote30_0);
+    gpiote.intenset0.write(.{ .in0 = .set });
+
+    var rx_buf: [8 * 1024]u8 align(4) = undefined;
+    var uart = Uart21.init(pac.p1_s, 1, .{
+        .tx_pin = 9,
+        .rx_pin = 8,
+        .rx_buf = &rx_buf,
+    });
+
+    uart.bind();
+    uart.send("Hello, world!\r\n");
 
     if (pac.vpr00_s.initpc.read().initpc != 0) {
         pac.vpr00_s.cpurun.write(.{ .en = .running });
     }
 
-    // var buf: [2]u8 = undefined;
+    // uart echo
+    try uart.startRX(4);
     while (true) {
-        // try uart.reader.readSliceAll(&buf);
-        // try uart.writer.writeAll(&buf);
-        // try uart.reader.streamExact(&uart.writer, 1);
-        uart.size = 3;
-        const b = try uart.reader.take(3);
-        try uart.writer.writeAll(b);
-        try uart.writer.flush();
-    }
+        asm volatile ("cpsid i" ::: .{ .memory = true });
+        defer asm volatile (
+            \\cpsie i
+            \\isb
+            ::: .{ .memory = true });
 
-    while (true) asm volatile ("wfe");
+        if (pressed.swap(false, .acq_rel)) {
+            uart.send("\r\nbutton pressed\r\n");
+        }
+
+        if (uart.pending.swap(false, .acq_rel)) {
+            const buffered = uart.buffered();
+            uart.send(buffered);
+
+            if (std.mem.eql(u8, buffered, "quit")) break;
+
+            try uart.startRX(4);
+            continue;
+        }
+
+        asm volatile ("wfi" ::: .{ .memory = true });
+    }
+}
+
+fn gpioteHandle() callconv(pac.interrupt) void {
+    const gpiote = pac.gpiote30_s;
+    gpiote.events_in[0].write(.{ .events_in = .not_generated });
+
+    pressed.store(true, .release);
 }
