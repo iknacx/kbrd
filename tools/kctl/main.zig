@@ -6,6 +6,7 @@ const patcher = @import("patcher.zig");
 
 const FlashOpts = struct {
     boot: bool = false,
+    force: bool = false,
 };
 
 pub fn main(init: std.process.Init) !void {
@@ -48,6 +49,8 @@ pub fn main(init: std.process.Init) !void {
         while (args.next()) |arg| {
             if (std.mem.eql(u8, arg, "--boot") or std.mem.eql(u8, arg, "boot")) {
                 opts.boot = true;
+            } else if (std.mem.eql(u8, arg, "--force") or std.mem.eql(u8, arg, "-f")) {
+                opts.force = true;
             } else {
                 return usage();
             }
@@ -64,7 +67,7 @@ fn usage() error{InvalidArgs} {
     std.log.err(
         \\usage:
         \\  kctl patch <elf> <slot_addr> <out.bin>
-        \\  kctl flash <device> <elf> [--boot]
+        \\  kctl flash <device> <elf> [--boot] [--force]
         \\  kctl boot <device>
     , .{});
     return error.InvalidArgs;
@@ -174,39 +177,59 @@ fn flashSerial(io: std.Io, allocator: std.mem.Allocator, device: []const u8, pat
     var __w = serial.writerStreaming(io, &wbuf);
     const writer = &__w.interface;
 
+    const spec: bp.SlotSpec = .{
+        .size = @intCast(payload_len),
+        .slot = @backingInt(kind),
+    };
+
     try writer.writeAll(&.{ 0xAA, 0x55 });
     try sendCommand(writer, .{
-        .id = .alloc,
-        .payload = .{ .alloc = .{
-            .size = @intCast(payload_len),
-            .slot = @backingInt(kind),
-        } },
+        .id = .probe,
+        .payload = .{ .probe = spec },
     });
 
     var res: bp.Header = try reader.takeStruct(bp.Header, .little);
-    const addr = blk: {
-        switch (res.id) {
-            .addr => break :blk res.payload.addr,
-            .status => {
-                std.log.err("alloc failed with status: {t}", .{res.payload.status});
-                return error.NoAddr;
-            },
-            else => return error.CorruptedHeader,
-        }
+    const info = switch (res.id) {
+        .info => res.payload.info,
+        .status => {
+            std.log.err("probe failed with status: {t}", .{res.payload.status});
+            return error.NoAddr;
+        },
+        else => return error.CorruptedHeader,
     };
 
-    const patched = try patcher.patchElf(allocator, raw, addr);
+    if (!opts.force and info.prev_addr != 0 and info.prev_size == payload_len) {
+        const prev_patched = try patcher.patchElf(allocator, raw, info.prev_addr);
+        defer allocator.free(prev_patched);
+
+        if (std.hash.Crc32.hash(prev_patched) == info.prev_chksum) {
+            std.log.info("Slot({t}) @ 0x{x} already up to date ({d} bytes), skipping flash", .{
+                kind, info.prev_addr, payload_len,
+            });
+            if (opts.boot) {
+                try writer.writeAll(&.{ 0xAA, 0x55 });
+                try sendCommand(writer, .{ .id = .boot, .payload = .{ .boot = {} } });
+                try expectStatus(reader);
+            }
+            return;
+        }
+    }
+
+    const patched = try patcher.patchElf(allocator, raw, info.next_addr);
     defer allocator.free(patched);
 
-    std.log.info("Slot({t}) @ 0x{x}, flashing {d} bytes", .{ kind, addr, payload_len });
+    std.log.info("Slot({t}) @ 0x{x}, flashing {d} bytes", .{ kind, info.next_addr, payload_len });
     if (!try confirm(io)) {
-        try sendCommand(writer, .{ .id = .cancel, .payload = .{ .cancel = {} } });
-        try expectStatus(reader);
         std.log.info("Aborted", .{});
         return;
     }
 
-    try sendCommand(writer, .{ .id = .flash, .payload = .{ .flash = {} } });
+    try writer.writeAll(&.{ 0xAA, 0x55 });
+    try sendCommand(writer, .{
+        .id = .flash,
+        .payload = .{ .flash = spec },
+    });
+    try expectStatus(reader);
 
     var offset: u32 = 0;
     var retries: u8 = bp.MAX_RETRIES;

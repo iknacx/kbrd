@@ -20,6 +20,7 @@ pub fn Uart(peri: anytype, irq: pac.Interrupt) type {
         rx_buf: []align(4) u8,
         cancel: ?*std.atomic.Value(bool) = null,
 
+        sync_idx: usize = 0,
         pending: std.atomic.Value(bool) = .init(false),
         rx_active: std.atomic.Value(bool) = .init(false),
 
@@ -110,6 +111,25 @@ pub fn Uart(peri: anytype, irq: pac.Interrupt) type {
             self.rx_active.store(false, .release);
 
             peri.intenset.write(.{ .dmarxend = .set });
+        }
+
+        pub fn pollSync(self: *Self, seq: []const u8) !bool {
+            if (seq.len == 0) return true;
+            if (!self.pending.swap(false, .acq_rel)) return false;
+
+            const b = self.buffered()[0];
+            if (b == seq[self.sync_idx]) {
+                self.sync_idx += 1;
+                if (self.sync_idx == seq.len) {
+                    self.sync_idx = 0;
+                    return true;
+                }
+            } else {
+                self.sync_idx = if (b == seq[0]) 1 else 0;
+            }
+
+            try self.startRX(1);
+            return false;
         }
 
         pub fn send(_: *Self, data: []const u8) void {

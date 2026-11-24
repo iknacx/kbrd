@@ -1,15 +1,22 @@
 pub const CHUNK_SIZE: u32 = 8 * 1024;
 pub const MAX_RETRIES: u8 = 3;
 
-pub const Alloc = extern struct {
+pub const SlotSpec = extern struct {
     size: u32,
     slot: u16,
     _pad: u16 = 0,
 };
 
+pub const Probe = extern struct {
+    next_addr: u32,
+    prev_addr: u32,
+    prev_size: u32,
+    prev_chksum: u32,
+};
+
 pub const Id = enum(u8) {
-    alloc = 0,
-    addr = 1,
+    probe = 0,
+    info = 1,
     flash = 2,
     status = 3,
     boot = 4,
@@ -27,9 +34,9 @@ pub const Status = enum(u8) {
 };
 
 pub const Command = extern union {
-    alloc: Alloc,
-    addr: u32,
-    flash: void,
+    probe: SlotSpec,
+    info: Probe,
+    flash: SlotSpec,
     status: Status,
     boot: void,
     cancel: void,
@@ -42,5 +49,5 @@ pub const Header = extern struct {
 };
 
 comptime {
-    if (@sizeOf(Header) != 12) @compileError("unexpected Header wire size");
+    if (@sizeOf(Header) != 20) @compileError("unexpected Header wire size");
 }

@@ -1,4 +1,4 @@
-// kbd bootloader
+// kbrd bootloader
 // * how to flash
 //
 // in gdb:
@@ -9,6 +9,9 @@
 const std = @import("std");
 const pac = @import("pac");
 const lib = @import("lib");
+const bp = @import("boot/protocol.zig");
+
+const Uart21 = lib.uart.Uart(pac.uarte21_s, .serial21);
 
 extern const __stack_start: anyopaque;
 
@@ -23,7 +26,7 @@ export const vector_table align(4) linksection(".vectors") = blk: {
 
     vt.setInterrupt(.timer00, &timerHandle);
     vt.setInterrupt(.gpiote30_0, &gpioteHandle);
-    vt.setInterrupt(.serial21, &uartHandle);
+    vt.setInterrupt(.serial21, &Uart21.interrupt);
     break :blk vt;
 };
 
@@ -58,23 +61,8 @@ fn enableDebugPort() void {
 }
 
 var led_on = true;
-var rx_done: std.atomic.Value(bool) = .init(false);
+var rx_buf: [bp.CHUNK_SIZE + 4]u8 align(4) = undefined;
 var button_pressed: std.atomic.Value(bool) = .init(false);
-
-const RxState = union(enum) {
-    const Payload = struct { slot: lib.Memory.Slot, len: u32 };
-    sync_aa,
-    sync_55,
-    meta,
-    payload: Payload,
-    crc_check: Payload,
-};
-
-var uart = lib.Uart{};
-var rx_byte: [1]u8 align(4) = undefined;
-var crc_buf: [4]u8 align(4) = undefined;
-var meta_buf: [6]u8 align(4) = undefined;
-var rx_state: RxState = .sync_aa;
 
 pub export fn _start() noreturn {
     enableDebugPort();
@@ -82,6 +70,13 @@ pub export fn _start() noreturn {
     lib.startup.initMemory();
     lib.startup.initHFXO();
 
+    asm volatile ("cpsie i" ::: .{ .memory = true });
+
+    main() catch {};
+    while (true) asm volatile ("wfe");
+}
+
+pub fn main() !void {
     const start = @intFromPtr(&__code_end);
     const limit = @intFromPtr(&__code_limit);
     var mem = lib.Memory.init(start, limit - start);
@@ -126,42 +121,47 @@ pub export fn _start() noreturn {
     timer.intenset.write(.{ .compare0 = .set });
     timer.tasks_start.write(.{ .tasks_start = .trigger });
 
-    // UART SETUP
-    uart.init(1, 9, 8);
-
-    const uarte = pac.uarte21_s;
-    uarte.intenset.write(.{ .dmarxend = .set });
-    pac.Interrupt.enable(.serial21);
+    var uart = Uart21.init(pac.p1_s, 1, .{
+        .tx_pin = 9,
+        .rx_pin = 8,
+        .rx_buf = &rx_buf,
+    });
+    uart.bind();
 
     var app_base: u32 = 0;
-
-    uart.recv(&rx_byte, false);
+    try uart.startRX(1);
     while (true) {
-        // Temporarily delay interrupts so it doesn't trigger before `wfi`
-        asm volatile ("cpsid i" ::: .{ .memory = true });
-        if (!rx_done.load(.acquire) and !button_pressed.load(.acquire)) {
-            asm volatile ("wfi" ::: .{ .memory = true });
-        }
-        asm volatile ("cpsie i" ::: .{ .memory = true });
+        const event: enum { none, uart, button } = blk: {
+            asm volatile ("cpsid i" ::: .{ .memory = true });
+            defer asm volatile ("cpsie i\nisb" ::: .{ .memory = true });
 
-        if (button_pressed.swap(false, .acq_rel)) {
-            if (mem.find(.code, 0)) |found| {
+            if (try uart.pollSync(&.{ 0xAA, 0x55 })) break :blk .uart;
+            if (button_pressed.swap(false, .acq_rel)) break :blk .button;
+
+            asm volatile ("wfi" ::: .{ .memory = true });
+            break :blk .none;
+        };
+
+        switch (event) {
+            .none => {},
+
+            .uart => {
+                if (handleKctl(&uart, &mem) catch null) |base| {
+                    app_base = base;
+                    break;
+                }
+
+                try uart.startRX(1);
+            },
+
+            .button => if (mem.find(.code, 0)) |found| {
                 app_base = @intFromPtr(found.data.ptr);
                 break;
-            }
-        }
-
-        if (rx_done.swap(false, .acq_rel)) {
-            uarte.errorsrc.write(.{ .overrun = true, .parity = true, .framing = true, .@"break" = true });
-            processUpdate(&mem);
+            },
         }
     }
 
-    pac.uarte21_s.intenclr.write(.{ .dmarxend = .clear });
-    pac.Interrupt.disable(.serial21);
-    pac.uarte21_s.tasks_dma.rx.stop.write(.{ .stop = .trigger });
-    pac.uarte21_s.events_dma.rx.end.write(.{ .end = .not_generated });
-    pac.uarte21_s.enable.write(.{ .enable = .disabled });
+    uart.deinit();
 
     // timer: disable interrupts
     timer.intenclr.write(.{ .compare0 = .clear });
@@ -183,8 +183,9 @@ pub export fn _start() noreturn {
     p0.pin_cnf[0].write(.{});
     p2.pin_cnf[0].write(.{});
 
+    // TODO: delete this when jumping to NS
+    pac.spu00_s.periph[12].perm.write(.{ .secattr = .secure, .dmasec = .secure });
     if (mem.find(.flpr, 0)) |flpr| {
-        pac.spu00_s.periph[12].perm.write(.{ .secattr = .secure, .dmasec = .secure });
         pac.vpr00_s.initpc.write(.{ .initpc = @intFromPtr(flpr.data.ptr) });
     }
 
@@ -212,6 +213,13 @@ pub export fn _start() noreturn {
         : .{ .memory = true });
 
     unreachable;
+}
+
+fn sendStatus(uart: *Uart21, status: bp.Status) void {
+    uart.send(std.mem.asBytes(&bp.Header{
+        .id = .status,
+        .payload = .{ .status = status },
+    }));
 }
 
 fn timerHandle() callconv(pac.interrupt) void {
@@ -243,96 +251,111 @@ fn gpioteHandle() callconv(pac.interrupt) void {
     button_pressed.store(true, .release);
 }
 
-fn uartHandle() callconv(pac.interrupt) void {
-    const uarte = pac.uarte21_s;
-    uarte.events_dma.rx.end.write(.{ .end = .not_generated });
-
-    rx_done.store(true, .release);
+fn allocSlot(mem: *lib.Memory, uart: *Uart21, spec: bp.SlotSpec) ?lib.Memory.Slot {
+    return mem.alloc(@fromBackingInt(spec.slot), spec.size) catch |err| {
+        sendStatus(uart, switch (err) {
+            error.OutOfMemory => .oom,
+            else => .invalid_state,
+        });
+        return null;
+    };
 }
 
-fn processUpdate(mem: *lib.Memory) void {
-    switch (rx_state) {
-        .sync_aa => {
-            if (rx_byte[0] == 0xAA) rx_state = .sync_55;
-            uart.recv(&rx_byte, false);
-        },
-        .sync_55 => {
-            if (rx_byte[0] == 0x55) {
-                rx_state = .meta;
-                uart.recv(&meta_buf, false);
-            } else {
-                if (rx_byte[0] != 0xAA) rx_state = .sync_aa;
-                uart.recv(&rx_byte, false);
-            }
-        },
-        .meta => {
-            const len = std.mem.readInt(u32, meta_buf[0..4], .little);
-            if (len == 0 or len > 0xFFFF) {
-                rx_state = .sync_aa;
-                uart.recv(&rx_byte, false);
-                return;
-            }
+fn handleKctl(uart: *Uart21, mem: *lib.Memory) !?u32 {
+    while (true) {
+        const hdr_raw = try uart.recv(@sizeOf(bp.Header));
+        const hdr: *const bp.Header = @ptrCast(@alignCast(hdr_raw));
 
-            // SAFETY: mem.alloc already checks if it's the right value
-            const raw = std.mem.readInt(u16, meta_buf[4..6], .little);
-            const kind: lib.Memory.Slot.Kind = @fromBackingInt(raw);
+        switch (hdr.id) {
+            .probe => {
+                const spec = hdr.payload.probe;
+                const next = allocSlot(mem, uart, spec) orelse return null;
+                const prev = mem.find(@fromBackingInt(spec.slot), 0);
 
-            const slot = mem.alloc(kind, @divCeil(len + 16, lib.Memory.PAGE_SIZE)) catch {
-                uart.writer.writeInt(u32, 0, .little) catch unreachable;
-                uart.writer.flush() catch unreachable;
+                uart.send(std.mem.asBytes(&bp.Header{
+                    .id = .info,
+                    .payload = .{ .info = .{
+                        .next_addr = @intFromPtr(next.data.ptr),
+                        .prev_addr = if (prev) |p| @intFromPtr(p.data.ptr) else 0,
+                        .prev_size = if (prev) |p| p.footer.length else 0,
+                        .prev_chksum = if (prev) |p| p.footer.chksum else 0,
+                    } },
+                }));
+                return null;
+            },
 
-                rx_state = .sync_aa;
-                uart.recv(&rx_byte, false);
-                return;
-            };
+            .flash => {
+                const spec = hdr.payload.flash;
+                var target_slot = allocSlot(mem, uart, spec) orelse return null;
+                sendStatus(uart, .ok);
 
-            rx_state = .{ .payload = .{ .slot = slot, .len = len } };
-            const ram: [*]u8 = @ptrFromInt(0x2000_0000);
-            uart.recv(ram[0..len], false);
-
-            uart.writer.writeInt(u32, @intFromPtr(slot.data.ptr), .little) catch unreachable;
-            uart.writer.flush() catch unreachable;
-        },
-        .payload => |p| {
-            uart.recv(&crc_buf, false);
-            rx_state = .{ .crc_check = p };
-        },
-
-        .crc_check => |*p| {
-            const flasher_crc = std.mem.readInt(u32, &crc_buf, .little);
-
-            const ram: [*]const u8 = @ptrFromInt(0x2000_0000);
-            const ram_crc = std.hash.Crc32.hash(ram[0..p.len]);
-
-            const committed = blk: {
                 const nvm: lib.Nvm = .{
                     .min_addr = @intFromPtr(mem.mem.ptr),
                     .max_addr = @intFromPtr(mem.mem.ptr) + mem.mem.len,
                 };
 
-                if (flasher_crc != ram_crc) break :blk false;
-                if (p.len > p.slot.data.len) break :blk false;
-                nvm.write(@intFromPtr(p.slot.data.ptr), ram[0..p.len]) catch break :blk false;
-                if (std.hash.Crc32.hash(p.slot.data[0..p.len]) != flasher_crc) break :blk false;
-                p.slot.commitWith(nvm) catch break :blk false;
-                break :blk true;
-            };
+                var size: usize = spec.size;
+                var offset: usize = 0;
+                var retries: u8 = bp.MAX_RETRIES;
+                const flashed = while (size != 0) {
+                    const raw = try uart.recv(@min(size, bp.CHUNK_SIZE) + 4);
+                    const chunk = raw[0 .. raw.len - 4];
+                    const crc = std.mem.readInt(u32, raw[raw.len - 4 ..][0..4], .little);
 
-            if (!committed) {
-                uart.writer.writeAll("ER") catch unreachable;
-                uart.writer.flush() catch unreachable;
+                    if (crc != std.hash.Crc32.hash(chunk)) {
+                        sendStatus(uart, .bad_crc);
+                        if (retries == 0) break false;
+                        retries -= 1;
+                        continue;
+                    }
 
-                rx_state = .sync_aa;
-                uart.recv(&rx_byte, false);
-                return;
-            }
+                    nvm.write(@intFromPtr(target_slot.data.ptr) + offset, chunk) catch {
+                        sendStatus(uart, .invalid_state);
+                        break false;
+                    };
 
-            uart.writer.writeAll("OK") catch unreachable;
-            uart.writer.flush() catch unreachable;
+                    if (std.hash.Crc32.hash(target_slot.data[offset .. offset + chunk.len]) != crc) {
+                        sendStatus(uart, .bad_crc);
+                        if (retries == 0) break false;
+                        retries -= 1;
+                        continue;
+                    }
 
-            uart.recv(&rx_byte, false);
-            rx_state = .sync_aa;
-        },
+                    offset += chunk.len;
+                    size -= chunk.len;
+                    retries = bp.MAX_RETRIES;
+
+                    if (size == 0) {
+                        target_slot.commitWith(nvm) catch {
+                            sendStatus(uart, .invalid_state);
+                            break false;
+                        };
+                    }
+
+                    sendStatus(uart, .ok);
+                } else true;
+
+                if (!flashed) return null;
+            },
+
+            .cancel => {
+                sendStatus(uart, .ok);
+                return null;
+            },
+
+            .boot => {
+                if (mem.find(.code, 0)) |found| {
+                    sendStatus(uart, .ok);
+                    return @intFromPtr(found.data.ptr);
+                }
+                sendStatus(uart, .invalid_state);
+            },
+
+            else => {
+                sendStatus(uart, .bad_cmd);
+                return null;
+            },
+        }
     }
 }
 

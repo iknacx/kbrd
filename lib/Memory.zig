@@ -30,11 +30,17 @@ pub const Slot = struct {
     footer: *Footer,
     staged: ?Footer = null,
 
-    fn getDataSlice(footer: *Footer, page_count: u32) []u8 {
-        const slot_bytes_len = page_count * PAGE_SIZE - @sizeOf(Footer);
-        const addr = @intFromPtr(footer) - slot_bytes_len;
+    /// Returns the number of hardware pages required to store `byte_len` bytes plus a footer.
+    pub fn pageCount(byte_len: u32) usize {
+        const span = std.math.add(u64, byte_len, @sizeOf(Footer)) catch unreachable;
+        return @intCast(std.math.divCeil(u64, span, PAGE_SIZE) catch unreachable);
+    }
+
+    fn getDataSlice(footer: *Footer, byte_len: u32) []u8 {
+        const span = pageCount(byte_len) * PAGE_SIZE - @sizeOf(Footer);
+        const addr = @intFromPtr(footer) - span;
         const ptr: [*]u8 = @ptrFromInt(addr);
-        return ptr[0..slot_bytes_len];
+        return ptr[0..byte_len];
     }
 
     /// creates a new slot with footer in ram before it is commited
@@ -90,7 +96,7 @@ pub const Slot = struct {
 
         const f = self.staged orelse self.footer.*;
 
-        try writer.print("Slot @ 0x{x}: (kind: {t}, index: {d}, length in pages: {d}, checksum: 0x{x}, fptr: 0x{x}) ", .{
+        try writer.print("Slot @ 0x{x}: (kind: {t}, index: {d}, length: {d} bytes, checksum: 0x{x}, fptr: 0x{x}) ", .{
             ptr,      f.kind,   f.index,
             f.length, f.chksum, @intFromPtr(self.footer),
         });
@@ -109,10 +115,10 @@ const Footer = bitpack struct(u128) {
     // current slot's index, last slot gets loaded
     index: u32 = 0,
 
-    // tells how long the slot's logical payload is in hardware pages
-    length: u32 = 1,
+    // logical payload size in bytes
+    length: u32 = 0,
 
-    // CRC-32/ISO-HDLC over `slot.data`.
+    // CRC-32/ISO-HDLC over `slot.data` (exact used bytes).
     chksum: u32 = 0,
 };
 
@@ -150,6 +156,12 @@ fn getIndex(self: Memory, page_offset: usize) usize {
     return self.mem.len - page_offset * PAGE_SIZE - @sizeOf(Footer);
 }
 
+fn pagesForBytes(self: Memory, byte_len: u32) ?usize {
+    if (byte_len == 0) return null;
+    if (byte_len > self.mem.len -| @sizeOf(Footer)) return null;
+    return Slot.pageCount(byte_len);
+}
+
 /// looks for the latest slot (according to footer 'index')
 /// each kind of slot has their independent footer 'index'
 ///
@@ -165,10 +177,16 @@ pub fn find(self: Memory, kind: Slot.Kind, start_page: usize) ?Slot {
         const idx = self.getIndex(offset);
         const footer: *Footer = @ptrCast(@alignCast(&self.mem[idx]));
 
-        if (footer.magic != Footer.MAGIC or footer.length == 0 or offset + footer.length > self.pages) {
+        const pages = if (footer.magic == Footer.MAGIC) self.pagesForBytes(footer.length) else null;
+        const step = pages orelse {
             length = 1;
             continue;
-        } else length = footer.length;
+        };
+        if (offset + step > self.pages) {
+            length = 1;
+            continue;
+        }
+        length = step;
 
         if (footer.kind != kind) continue;
 
@@ -190,11 +208,11 @@ pub fn find(self: Memory, kind: Slot.Kind, start_page: usize) ?Slot {
     return null;
 }
 
-/// determines where to place next 'kind' slot spanning 'page_count' pages
+/// determines where to place next 'kind' slot storing `byte_len` payload bytes
 /// avoids collisions with other slot types and wraps around the memory
-pub fn alloc(self: Memory, kind: Slot.Kind, page_count: usize) !Slot {
-    if (page_count == 0) return error.ZeroSize;
-    if (page_count > self.pages) return error.OutOfMemory;
+pub fn alloc(self: Memory, kind: Slot.Kind, byte_len: u32) !Slot {
+    if (byte_len == 0) return error.ZeroSize;
+    const page_count = self.pagesForBytes(byte_len) orelse return error.OutOfMemory;
 
     // fallback values
     var index: u32 = 0;
@@ -203,8 +221,9 @@ pub fn alloc(self: Memory, kind: Slot.Kind, page_count: usize) !Slot {
     // find an existing slot, and update the fallback values
     if (self.find(kind, 0)) |slot| {
         const self_offset = self.getOffset(slot);
+        const slot_pages = self.pagesForBytes(slot.footer.length) orelse return error.InvalidFooter;
 
-        offset = self_offset + slot.footer.length;
+        offset = self_offset + slot_pages;
         if (offset >= self.pages) offset -= self.pages;
 
         index = slot.footer.index +% 1;
@@ -225,7 +244,8 @@ pub fn alloc(self: Memory, kind: Slot.Kind, page_count: usize) !Slot {
 
     for (protect, 0..) |k, i| if (self.find(k, 0)) |slot| {
         const r_start = self.getOffset(slot);
-        const r_end = r_start + slot.footer.length - 1;
+        const r_pages = self.pagesForBytes(slot.footer.length) orelse continue;
+        const r_end = r_start + r_pages - 1;
         regions[i] = .{ .start = r_start, .end = r_end };
     };
 
@@ -251,13 +271,17 @@ pub fn alloc(self: Memory, kind: Slot.Kind, page_count: usize) !Slot {
         .magic = Footer.MAGIC,
         .kind = kind,
         .index = index,
-        .length = @intCast(page_count),
+        .length = byte_len,
         .chksum = 0,
     });
 }
 
 // --- tests ---
 const testing = std.testing;
+
+fn testBytes(page_count: usize) u32 {
+    return @intCast(page_count * PAGE_SIZE - @sizeOf(Footer));
+}
 
 fn expectPhysicalAddress(mem: Memory, slot: Memory.Slot, offset: usize, page_count: usize) !void {
     // calculate the address of slot payload with offset and page count
@@ -266,10 +290,8 @@ fn expectPhysicalAddress(mem: Memory, slot: Memory.Slot, offset: usize, page_cou
     // compare it to the payload slice stored in slot
     try testing.expectEqual(expected_addr, @intFromPtr(slot.data.ptr));
 
-    // seek to the end of payload slice
-    // and compare overflowed byte address with slot footer address
-    const end = &slot.data.ptr[slot.data.len];
-    try testing.expectEqual(@intFromPtr(slot.footer), @intFromPtr(end));
+    const span_end = &slot.data.ptr[page_count * PAGE_SIZE - @sizeOf(Footer)];
+    try testing.expectEqual(@intFromPtr(slot.footer), @intFromPtr(span_end));
 }
 
 test "fix misaligned buffer at init" {
@@ -295,13 +317,13 @@ test "basic sequential alloc" {
     var raw: [8 * PAGE_SIZE]u8 align(PAGE_SIZE) = undefined;
     const mem = Memory.init(@intFromPtr(&raw), raw.len);
 
-    var s1 = try mem.alloc(.code, 1);
+    var s1 = try mem.alloc(.code, testBytes(1));
     try s1.commit();
     try testing.expectEqual(@as(u32, 0), s1.footer.index);
     try testing.expectEqual(@as(usize, 0), mem.getOffset(s1));
     try expectPhysicalAddress(mem, s1, 0, 1);
 
-    var s2 = try mem.alloc(.code, 2);
+    var s2 = try mem.alloc(.code, testBytes(2));
     try s2.commit();
     try testing.expectEqual(@as(u32, 1), s2.footer.index);
     try testing.expectEqual(@as(usize, 1), mem.getOffset(s2));
@@ -317,17 +339,17 @@ test "correct wrap around" {
     const mem = Memory.init(@intFromPtr(&raw), raw.len);
 
     { // occupy 3/4 of memory
-        var tmp = try mem.alloc(.code, 3);
+        var tmp = try mem.alloc(.code, testBytes(3));
         try tmp.commit();
     }
 
     // try to allocate a smaller slot but enough to cause wrap around
-    var wrap = try mem.alloc(.code, 2);
+    var wrap = try mem.alloc(.code, testBytes(2));
     try wrap.commit();
 
     // it should have wrapped back to offset 0
     try testing.expectEqual(@as(usize, 0), mem.getOffset(wrap));
-    try testing.expectEqual(@as(u32, 2), wrap.footer.length);
+    try testing.expectEqual(testBytes(2), wrap.footer.length);
 }
 
 test "wrap around skipping active slot at 0" {
@@ -335,25 +357,25 @@ test "wrap around skipping active slot at 0" {
     const mem = Memory.init(@intFromPtr(&raw), raw.len);
 
     { // allocate call fixed at 0
-        var tmp = try mem.alloc(.call, 1);
+        var tmp = try mem.alloc(.call, testBytes(1));
         try tmp.commit();
     }
 
     { // leave only one page left at the end
-        var tmp = try mem.alloc(.code, 2);
+        var tmp = try mem.alloc(.code, testBytes(2));
         try tmp.commit();
     }
 
     // extra: trying to allocate another slot type should fail
-    try testing.expectError(error.OutOfMemory, mem.alloc(.data, 2));
+    try testing.expectError(error.OutOfMemory, mem.alloc(.data, testBytes(2)));
 
     // allocate a bigger slot that doesn't fit at the end
-    var wrap = try mem.alloc(.code, 2);
+    var wrap = try mem.alloc(.code, testBytes(2));
     try wrap.commit();
 
     // it should wrap around and jump the call slot, being placed at index 1
     try testing.expectEqual(@as(usize, 1), mem.getOffset(wrap));
-    try testing.expectEqual(@as(u32, 2), wrap.footer.length);
+    try testing.expectEqual(testBytes(2), wrap.footer.length);
     try expectPhysicalAddress(mem, wrap, 1, 2);
 }
 
@@ -362,20 +384,20 @@ test "allocate slot in the middle" {
     const mem = Memory.init(@intFromPtr(&raw), raw.len);
 
     { // create first code slot
-        var tmp = try mem.alloc(.code, 2);
+        var tmp = try mem.alloc(.code, testBytes(2));
         try tmp.commit();
     }
 
     // allocate call slot 4 times, last one is active
     // leaves a gap of length 3 pages
     for (0..4) |_| {
-        var tmp = try mem.alloc(.call, 1);
+        var tmp = try mem.alloc(.call, testBytes(1));
         try tmp.commit();
     }
 
     // since after the last code slot there's a gap
     // allocating a slot of length 3 should fit in there
-    var code = try mem.alloc(.code, 3);
+    var code = try mem.alloc(.code, testBytes(3));
     try code.commit();
 
     try testing.expectEqual(@as(usize, 2), mem.getOffset(code));
@@ -391,15 +413,15 @@ test "overwrite itself" {
     const mem = Memory.init(@intFromPtr(&raw), raw.len);
 
     // fill the entire memory with code slot
-    var s1 = try mem.alloc(.code, 16);
+    var s1 = try mem.alloc(.code, testBytes(16));
     try s1.commit();
     try testing.expectEqual(@as(usize, 0), mem.getOffset(s1));
 
     // allocating another type of slot should fail
-    try testing.expectError(error.OutOfMemory, mem.alloc(.data, 1));
+    try testing.expectError(error.OutOfMemory, mem.alloc(.data, testBytes(1)));
 
     // but trying to allocate the same type of slot is allowed
-    var s2 = try mem.alloc(.code, 1);
+    var s2 = try mem.alloc(.code, testBytes(1));
     try s2.commit();
     try testing.expectEqual(@as(usize, 0), mem.getOffset(s2));
 }
@@ -410,18 +432,18 @@ test "reuse old slots" {
 
     // simulate history of rewrites
     for (0..2) |_| {
-        var tmp_code = try mem.alloc(.code, 1);
+        var tmp_code = try mem.alloc(.code, testBytes(1));
         try tmp_code.commit();
 
-        var tmp_data = try mem.alloc(.data, 1);
+        var tmp_data = try mem.alloc(.data, testBytes(1));
         try tmp_data.commit();
     }
 
     // latest slots
-    var active_code = try mem.alloc(.code, 1);
+    var active_code = try mem.alloc(.code, testBytes(1));
     try active_code.commit();
 
-    var active_data = try mem.alloc(.data, 1);
+    var active_data = try mem.alloc(.data, testBytes(1));
     try active_data.commit();
 
     // checking correct index
@@ -430,7 +452,7 @@ test "reuse old slots" {
 
     // here is the end of memory, this allocation should be placed
     // at the start of memory, and safely overwrite unused (old) slots
-    var big_code = try mem.alloc(.code, 3);
+    var big_code = try mem.alloc(.code, testBytes(3));
     try big_code.commit();
 
     try testing.expectEqual(@as(usize, 0), mem.getOffset(big_code));
@@ -441,19 +463,19 @@ test "skip small gap and protected (active) slot" {
     const mem = Memory.init(@intFromPtr(&raw), raw.len);
 
     {
-        var tmp = try mem.alloc(.code, 2);
+        var tmp = try mem.alloc(.code, testBytes(2));
         try tmp.commit();
     }
 
     // allocate data slot 3 times, leaving 2 obsolete, and last one active
     // generating a gap of 2 pages
     for (0..3) |_| {
-        var tmp = try mem.alloc(.data, 1);
+        var tmp = try mem.alloc(.data, testBytes(1));
         try tmp.commit();
     }
 
     // allocate a new code slot, but with length of 3
-    var next_code = try mem.alloc(.code, 3);
+    var next_code = try mem.alloc(.code, testBytes(3));
     try next_code.commit();
 
     // the new code should not fit between the code and data gap (2)
@@ -467,13 +489,13 @@ test "complex case" {
     const mem = Memory.init(@intFromPtr(&raw), raw.len);
 
     { // first code slot
-        var code = try mem.alloc(.code, 1);
+        var code = try mem.alloc(.code, testBytes(1));
         try code.commit();
         try testing.expectEqual(0, mem.getOffset(code));
     }
 
     for (0..3) |i| { // leave 2 gaps behind + active data slot
-        var data = try mem.alloc(.data, 1);
+        var data = try mem.alloc(.data, testBytes(1));
         try data.commit();
         try testing.expectEqual(i + 1, mem.getOffset(data));
     }
@@ -481,13 +503,13 @@ test "complex case" {
     // fill the gaps by data, needed because allocator will
     // optimize space, and won't let us have gaps because call slot is new
     for (0..2) |i| {
-        var tmp = try mem.alloc(.call, 1);
+        var tmp = try mem.alloc(.call, testBytes(1));
         try tmp.commit();
         try testing.expectEqual(i + 1, mem.getOffset(tmp));
     }
 
     for (0..4) |i| { // leave 3 gaps behind + active call slot
-        var call = try mem.alloc(.call, 1);
+        var call = try mem.alloc(.call, testBytes(1));
         try call.commit();
         try testing.expectEqual(i + 4, mem.getOffset(call));
     }
@@ -495,7 +517,7 @@ test "complex case" {
     // now code needs 4 pages
     // it does not fit in any of the gaps, so it must be placed after active call slot
     {
-        var code = try mem.alloc(.code, 4);
+        var code = try mem.alloc(.code, testBytes(4));
         try code.commit();
         try testing.expectEqual(8, mem.getOffset(code));
         try expectPhysicalAddress(mem, code, 8, 4);
@@ -503,12 +525,12 @@ test "complex case" {
 
     {
         // let's advance code one more time so it ends up at the end of mem
-        var code = try mem.alloc(.code, 1);
+        var code = try mem.alloc(.code, testBytes(1));
         try code.commit();
         try testing.expectEqual(12, mem.getOffset(code));
 
         // also move call slot to increase the gap, it will use a code gap
-        var call = try mem.alloc(.call, 1);
+        var call = try mem.alloc(.call, testBytes(1));
         try call.commit();
         try testing.expectEqual(8, mem.getOffset(call));
     }
@@ -517,7 +539,7 @@ test "complex case" {
         // now there are 3 pages empty at the end but code needs 4
         // it must wrap around, but it also doesn't fit between start and active data
         // so it skips that gap and ends up living in between data and call
-        var code = try mem.alloc(.code, 4);
+        var code = try mem.alloc(.code, testBytes(4));
         try code.commit();
         try testing.expectEqual(4, mem.getOffset(code));
         try expectPhysicalAddress(mem, code, 4, 4);
@@ -528,7 +550,7 @@ test "ignore corrupted slot" {
     var raw: [4 * PAGE_SIZE]u8 align(PAGE_SIZE) = undefined;
     const mem = Memory.init(@intFromPtr(&raw), raw.len);
 
-    var s1 = try mem.alloc(.code, 1);
+    var s1 = try mem.alloc(.code, testBytes(1));
     try s1.commit();
     try testing.expectEqual(@as(u32, 0), s1.footer.index);
 
@@ -536,7 +558,7 @@ test "ignore corrupted slot" {
     s1.footer.magic = 0xDEAD;
 
     // should overwrite corrupted slot
-    var s2 = try mem.alloc(.code, 1);
+    var s2 = try mem.alloc(.code, testBytes(1));
     try s2.commit();
     try testing.expectEqual(@as(usize, 0), mem.getOffset(s2));
 
@@ -548,21 +570,21 @@ test "OOM when memory is full" {
     var raw: [4 * PAGE_SIZE]u8 align(PAGE_SIZE) = undefined;
     const mem = Memory.init(@intFromPtr(&raw), raw.len);
 
-    var s1 = try mem.alloc(.code, 4);
+    var s1 = try mem.alloc(.code, testBytes(4));
     try s1.commit();
 
-    try testing.expectError(error.OutOfMemory, mem.alloc(.data, 1));
+    try testing.expectError(error.OutOfMemory, mem.alloc(.data, testBytes(1)));
 }
 
 test "reaching index overflow" {
     var raw: [8 * PAGE_SIZE]u8 align(PAGE_SIZE) = undefined;
     const mem = Memory.init(@intFromPtr(&raw), raw.len);
 
-    var s1 = try mem.alloc(.code, 1);
+    var s1 = try mem.alloc(.code, testBytes(1));
     try s1.commit();
     s1.footer.index = std.math.maxInt(u32);
 
-    var s2 = try mem.alloc(.code, 1);
+    var s2 = try mem.alloc(.code, testBytes(1));
     try s2.commit();
     try testing.expectEqual(@as(u32, 0), s2.footer.index);
 
@@ -584,15 +606,15 @@ test "full emulation + update rollback" {
 
     { // first boot, flashing fw
         const mem = Memory.init(@intFromPtr(&raw), raw.len);
-        var code = try mem.alloc(.code, 2);
+        var code = try mem.alloc(.code, testBytes(2));
         @memcpy(code.data[0..code_payload.len], code_payload);
         try code.commit();
 
-        var call = try mem.alloc(.call, 1);
+        var call = try mem.alloc(.call, testBytes(1));
         @memcpy(call.data[0..call_payload1.len], call_payload1);
         try call.commit();
 
-        var data = try mem.alloc(.data, 3);
+        var data = try mem.alloc(.data, testBytes(3));
         @memcpy(data.data[0..data_payload.len], data_payload);
         try data.commit();
     }
@@ -604,13 +626,13 @@ test "full emulation + update rollback" {
         const call = mem.find(.call, 0).?;
 
         try testing.expectEqual(@as(usize, 0), mem.getOffset(code));
-        try testing.expectEqual(@as(u32, 2), code.footer.length);
+        try testing.expectEqual(testBytes(2), code.footer.length);
 
         try testing.expectEqual(@as(usize, 2), mem.getOffset(call));
-        try testing.expectEqual(@as(u32, 1), call.footer.length);
+        try testing.expectEqual(testBytes(1), call.footer.length);
 
         try testing.expectEqual(@as(usize, 3), mem.getOffset(data));
-        try testing.expectEqual(@as(u32, 3), data.footer.length);
+        try testing.expectEqual(testBytes(3), data.footer.length);
 
         const code_read = code.data[0..code_payload.len];
         try testing.expectEqualStrings(code_payload, code_read);
@@ -625,18 +647,18 @@ test "full emulation + update rollback" {
     { // uploaded call and code, but only code fails
         const mem = Memory.init(@intFromPtr(&raw), raw.len);
 
-        var call = try mem.alloc(.call, 2);
+        var call = try mem.alloc(.call, testBytes(2));
         @memcpy(call.data[0..call_payload2.len], call_payload2);
         try call.commit();
 
-        var code = try mem.alloc(.code, 3);
+        var code = try mem.alloc(.code, testBytes(3));
         @memcpy(code.data[0..bad_payload.len], bad_payload);
 
         try code.commit();
 
         const found_call = mem.find(.call, 0).?;
         try testing.expectEqual(@as(usize, 6), mem.getOffset(found_call));
-        try testing.expectEqual(@as(u32, 2), found_call.footer.length);
+        try testing.expectEqual(testBytes(2), found_call.footer.length);
         try expectPhysicalAddress(mem, found_call, 6, 2);
 
         const read_call = found_call.data[0..call_payload2.len];
@@ -644,7 +666,7 @@ test "full emulation + update rollback" {
 
         const found_code = mem.find(.code, 0).?;
         try testing.expectEqual(@as(usize, 8), mem.getOffset(found_code));
-        try testing.expectEqual(@as(u32, 3), found_code.footer.length);
+        try testing.expectEqual(testBytes(3), found_code.footer.length);
         try expectPhysicalAddress(mem, found_code, 8, 3);
 
         const read = found_code.data[0..bad_payload.len];
@@ -661,13 +683,13 @@ test "full emulation + update rollback" {
         const call = mem.find(.call, 0).?;
 
         try testing.expectEqual(@as(usize, 0), mem.getOffset(code));
-        try testing.expectEqual(@as(u32, 2), code.footer.length);
+        try testing.expectEqual(testBytes(2), code.footer.length);
 
         try testing.expectEqual(@as(usize, 3), mem.getOffset(data));
-        try testing.expectEqual(@as(u32, 3), data.footer.length);
+        try testing.expectEqual(testBytes(3), data.footer.length);
 
         try testing.expectEqual(@as(usize, 6), mem.getOffset(call));
-        try testing.expectEqual(@as(u32, 2), call.footer.length);
+        try testing.expectEqual(testBytes(2), call.footer.length);
 
         const read_code = code.data[0..code_payload.len];
         try testing.expectEqualStrings(code_payload, read_code);
@@ -690,12 +712,12 @@ test "corrupted payload CRC rejects latest slot and falls back to previous" {
     {
         const mem = Memory.init(@intFromPtr(&raw), raw.len);
 
-        var s1 = try mem.alloc(.code, 2);
+        var s1 = try mem.alloc(.code, testBytes(2));
         @memcpy(s1.data[0..p1.len], p1);
         try s1.commit();
         try testing.expect(s1.check());
 
-        var s2 = try mem.alloc(.code, 2);
+        var s2 = try mem.alloc(.code, testBytes(2));
         @memcpy(s2.data[0..p2.len], p2);
         try s2.commit();
         try testing.expect(s2.check());
@@ -709,4 +731,46 @@ test "corrupted payload CRC rejects latest slot and falls back to previous" {
     const found = mem.find(.code, 0).?;
     try testing.expectEqual(@as(usize, 0), mem.getOffset(found));
     try testing.expectEqualStrings(p1, found.data[0..p1.len]);
+}
+
+test "exact byte length ignores trailing residual bytes in checksum" {
+    var raw: [4 * PAGE_SIZE]u8 align(PAGE_SIZE) = undefined;
+    @memset(&raw, 0xAA);
+
+    const payload = "hello, world!";
+    const mem = Memory.init(@intFromPtr(&raw), raw.len);
+
+    var s1 = try mem.alloc(.code, payload.len);
+    @memcpy(s1.data, payload);
+    try s1.commit();
+
+    try testing.expectEqual(@as(u32, payload.len), s1.footer.length);
+    try testing.expectEqual(payload.len, s1.data.len);
+    try testing.expectEqual(std.hash.Crc32.hash(payload), s1.footer.chksum);
+
+    // Mutate unused tail bytes between payload end and footer; slot remains valid.
+    raw[3 * PAGE_SIZE + payload.len + 5] ^= 0x55;
+
+    const found = mem.find(.code, 0).?;
+    try testing.expectEqualStrings(payload, found.data);
+    try testing.expectEqual(std.hash.Crc32.hash(payload), found.footer.chksum);
+
+    // Boundary: one byte over 1 page (PAGE_SIZE - 16 + 1) spans 2 pages cleanly.
+    var s2 = try mem.alloc(.data, PAGE_SIZE - @sizeOf(Footer) + 1);
+    @memset(s2.data, 0x42);
+    try s2.commit();
+    try expectPhysicalAddress(mem, s2, 1, 2);
+}
+
+test "corrupted oversized footer length does not overflow" {
+    var raw: [4 * PAGE_SIZE]u8 align(PAGE_SIZE) = undefined;
+    @memset(&raw, 0xFF);
+
+    const mem = Memory.init(@intFromPtr(&raw), raw.len);
+    var s1 = try mem.alloc(.code, 16);
+    @memset(s1.data, 0x11);
+    try s1.commit();
+
+    s1.footer.length = std.math.maxInt(u32);
+    try testing.expect(mem.find(.code, 0) == null);
 }
