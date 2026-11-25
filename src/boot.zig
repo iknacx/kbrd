@@ -58,12 +58,6 @@ pub fn main(start: u32, limit: u32, reason: u8) !void {
 }
 
 fn jump(base: u32, mem: *const lib.Memory) noreturn {
-    // TODO: delete this when jumping to NS
-    pac.spu00_s.periph[12].perm.write(.{ .secattr = .secure, .dmasec = .secure });
-    if (mem.find(.flpr, 0)) |flpr| {
-        pac.vpr00_s.initpc.write(.{ .initpc = @intFromPtr(flpr.data.ptr) });
-    }
-
     asm volatile ("cpsid i" ::: .{ .memory = true });
 
     pac.power_s.gpregret[1].write(.{ .gpregret = 0xA0 });
@@ -76,6 +70,9 @@ fn jump(base: u32, mem: *const lib.Memory) noreturn {
     const reset: *const volatile u32 = @ptrFromInt(base + 4);
     const handler: *const fn () callconv(pac.interrupt) noreturn = @ptrFromInt(reset.*);
 
+    const start = @intFromPtr(mem.mem.ptr);
+    const limit = start + mem.mem.len;
+
     asm volatile (
         \\dsb
         \\msr msp, %[stack_val]
@@ -84,6 +81,8 @@ fn jump(base: u32, mem: *const lib.Memory) noreturn {
         :
         : [stack_val] "r" (stack.*),
           [jump_addr] "r" (handler),
+          [start] "{r0}" (start),
+          [limit] "{r1}" (limit),
         : .{ .memory = true });
 
     unreachable;
