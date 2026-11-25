@@ -46,13 +46,14 @@ pub fn main() !void {
     }
 }
 
-pub fn panic(msg: []const u8, _: ?*@import("std").builtin.StackTrace, _: ?usize) noreturn {
-    asm volatile ("bkpt #0"
+pub noinline fn panic(msg: []const u8, _: ?*@import("std").builtin.StackTrace, _: ?usize) noreturn {
+    asm volatile ("cpsid i"
         :
         : [ptr] "{r0}" (msg.ptr),
           [len] "{r1}" (msg.len),
         : .{ .memory = true });
-    while (true) {
-        asm volatile ("wfe");
-    }
+    pac.power_s.gpregret[0].write(.{ .gpregret = 0xFA });
+    @as(*volatile u32, @ptrFromInt(0xE000ED0C)).* = 0x05FA0004;
+    asm volatile ("dsb" ::: .{ .memory = true });
+    while (true) {}
 }

@@ -10,6 +10,7 @@ const std = @import("std");
 const pac = @import("pac");
 const lib = @import("lib");
 const bp = @import("boot/protocol.zig");
+const recovery = @import("boot/recovery.zig");
 
 const Uart21 = lib.uart.Uart(pac.uarte21_s, .serial21);
 
@@ -21,7 +22,7 @@ export const vector_table align(4) linksection(".vectors") = blk: {
         .reset = @ptrCast(&_start),
     };
 
-    vt.setInterrupt(.timer00, &timerHandle);
+    vt.setInterrupt(.timer20, &timerHandle);
     vt.setInterrupt(.gpiote30_0, &gpioteHandle);
     vt.setInterrupt(.serial21, &Uart21.interrupt);
     break :blk vt;
@@ -29,21 +30,66 @@ export const vector_table align(4) linksection(".vectors") = blk: {
 
 var led_on = true;
 var rx_buf: [bp.CHUNK_SIZE + 4]u8 align(4) = undefined;
-var button_pressed: std.atomic.Value(bool) = .init(false);
+var cancel_recovery: std.atomic.Value(bool) = .init(false);
 
-pub export fn _start(start: u32, limit: u32) callconv(pac.interrupt) noreturn {
+pub export fn _start(start: u32, limit: u32, reason: u8) callconv(pac.interrupt) noreturn {
     lib.startup.initMemory();
     lib.startup.initHFXO();
 
     asm volatile ("cpsie i" ::: .{ .memory = true });
 
-    main(start, limit) catch |err| @panic(@errorName(err));
+    main(start, limit, reason) catch |err| @panic(@errorName(err));
     @panic("main exited");
 }
 
-pub fn main(start: u32, limit: u32) !void {
+pub fn main(start: u32, limit: u32, reason: u8) !void {
     var mem = lib.Memory.init(start, limit - start);
 
+    // 0xFA: kbrd panic/lockup; 0xDF: explicit DFU request from kbrd.
+    if (reason == 0xFA or reason == 0xDF) {
+        try recover(&mem);
+    }
+
+    if (mem.find(.code, 0)) |slot| {
+        jump(@intFromPtr(slot.data.ptr), &mem);
+    }
+
+    try recover(&mem);
+}
+
+fn jump(base: u32, mem: *const lib.Memory) noreturn {
+    // TODO: delete this when jumping to NS
+    pac.spu00_s.periph[12].perm.write(.{ .secattr = .secure, .dmasec = .secure });
+    if (mem.find(.flpr, 0)) |flpr| {
+        pac.vpr00_s.initpc.write(.{ .initpc = @intFromPtr(flpr.data.ptr) });
+    }
+
+    asm volatile ("cpsid i" ::: .{ .memory = true });
+
+    pac.power_s.gpregret[1].write(.{ .gpregret = 0xA0 });
+    lib.Nvm.invalidateCache();
+
+    const scb_vtor: *volatile u32 = @ptrFromInt(0xE000ED08);
+    scb_vtor.* = base;
+
+    const stack: *const volatile u32 = @ptrFromInt(base);
+    const reset: *const volatile u32 = @ptrFromInt(base + 4);
+    const handler: *const fn () callconv(pac.interrupt) noreturn = @ptrFromInt(reset.*);
+
+    asm volatile (
+        \\dsb
+        \\msr msp, %[stack_val]
+        \\isb
+        \\bx %[jump_addr]
+        :
+        : [stack_val] "r" (stack.*),
+          [jump_addr] "r" (handler),
+        : .{ .memory = true });
+
+    unreachable;
+}
+
+pub fn recover(mem: *lib.Memory) !void {
     const p0 = pac.p0_s;
     const p2 = pac.p2_s;
 
@@ -73,14 +119,14 @@ pub fn main(start: u32, limit: u32) !void {
     pac.Interrupt.enable(.gpiote30_0);
     gpiote.intenset0.write(.{ .in0 = .set });
 
-    const timer = pac.timer00_s;
+    const timer = pac.timer20_s;
     timer.cc[0].write(.{ .cc = 500_000 });
     timer.prescaler.write(.{ .prescaler = 4 });
     timer.bitmode.write(.{ .bitmode = .@"32bit" });
     timer.shorts.write(.{ .compare0_clear = .enabled });
 
     // setup interrupt and start timer
-    pac.Interrupt.enable(.timer00);
+    pac.Interrupt.enable(.timer20);
     timer.intenset.write(.{ .compare0 = .set });
     timer.tasks_start.write(.{ .tasks_start = .trigger });
 
@@ -88,28 +134,32 @@ pub fn main(start: u32, limit: u32) !void {
         .tx_pin = 9,
         .rx_pin = 8,
         .rx_buf = &rx_buf,
+        .cancel = &cancel_recovery,
     });
     uart.bind();
 
     var app_base: u32 = 0;
     try uart.startRX(1);
     while (true) {
-        const event: enum { none, uart, button } = blk: {
+        const event: enum { none, uart, cancel } = blk: {
             asm volatile ("cpsid i" ::: .{ .memory = true });
             defer asm volatile ("cpsie i\nisb" ::: .{ .memory = true });
 
             if (try uart.pollSync(&.{ 0xAA, 0x55 })) break :blk .uart;
-            if (button_pressed.swap(false, .acq_rel)) break :blk .button;
+            if (cancel_recovery.swap(false, .acq_rel)) break :blk .cancel;
 
             asm volatile ("wfi" ::: .{ .memory = true });
             break :blk .none;
         };
 
-        switch (event) {
+        sw: switch (event) {
             .none => {},
 
             .uart => {
-                if (handleKctl(&uart, &mem) catch null) |base| {
+                if (handleKctl(&uart, mem) catch |err| switch (err) {
+                    error.Canceled => continue :sw .cancel,
+                    else => null,
+                }) |base| {
                     app_base = base;
                     break;
                 }
@@ -117,9 +167,13 @@ pub fn main(start: u32, limit: u32) !void {
                 try uart.startRX(1);
             },
 
-            .button => if (mem.find(.code, 0)) |found| {
-                app_base = @intFromPtr(found.data.ptr);
-                break;
+            .cancel => {
+                if (mem.find(.code, 0)) |found| {
+                    app_base = @intFromPtr(found.data.ptr);
+                    break;
+                }
+
+                if (!uart.rx_active.load(.acquire)) try uart.startRX(1);
             },
         }
     }
@@ -128,7 +182,7 @@ pub fn main(start: u32, limit: u32) !void {
 
     // timer: disable interrupts
     timer.intenclr.write(.{ .compare0 = .clear });
-    pac.Interrupt.disable(.timer00);
+    pac.Interrupt.disable(.timer20);
 
     // timer: stop and clear register
     timer.tasks_stop.write(.{ .tasks_stop = .trigger });
@@ -146,50 +200,12 @@ pub fn main(start: u32, limit: u32) !void {
     p0.pin_cnf[0].write(.{});
     p2.pin_cnf[0].write(.{});
 
-    // TODO: delete this when jumping to NS
-    pac.spu00_s.periph[12].perm.write(.{ .secattr = .secure, .dmasec = .secure });
-    if (mem.find(.flpr, 0)) |flpr| {
-        pac.vpr00_s.initpc.write(.{ .initpc = @intFromPtr(flpr.data.ptr) });
-    }
-
-    // disable all interrupts
-    asm volatile ("cpsid i" ::: .{ .memory = true });
-
-    pac.power_s.gpregret[1].write(.{ .gpregret = 0xA0 });
-
-    lib.Nvm.invalidateCache();
-
-    const scb_vtor: *volatile u32 = @ptrFromInt(0xE000ED08);
-    scb_vtor.* = app_base;
-
-    const app_stack: *const volatile u32 = @ptrFromInt(app_base);
-    const app_reset: *const volatile u32 = @ptrFromInt(app_base + 4);
-
-    const app_handler: *const fn () callconv(pac.interrupt) noreturn = @ptrFromInt(app_reset.*);
-
-    asm volatile (
-        \\dsb
-        \\msr msp, %[stack_val]
-        \\isb
-        \\bx %[jump_addr]
-        :
-        : [stack_val] "r" (app_stack.*),
-          [jump_addr] "r" (app_handler),
-        : .{ .memory = true });
-
-    unreachable;
-}
-
-fn sendStatus(uart: *Uart21, status: bp.Status) void {
-    uart.send(std.mem.asBytes(&bp.Header{
-        .id = .status,
-        .payload = .{ .status = status },
-    }));
+    jump(app_base, mem);
 }
 
 fn timerHandle() callconv(pac.interrupt) void {
     const p2 = pac.p2_s;
-    const timer = pac.timer00_s;
+    const timer = pac.timer20_s;
 
     // clear interrupt
     timer.events_compare[0].write(.{ .events_compare = .not_generated });
@@ -213,111 +229,40 @@ fn gpioteHandle() callconv(pac.interrupt) void {
     // turn led off
     p2.outclr.write(.{ .pin0 = .clear });
 
-    button_pressed.store(true, .release);
-}
-
-fn allocSlot(mem: *lib.Memory, uart: *Uart21, spec: bp.SlotSpec) ?lib.Memory.Slot {
-    return mem.alloc(@fromBackingInt(spec.slot), spec.size) catch |err| {
-        sendStatus(uart, switch (err) {
-            error.OutOfMemory => .oom,
-            else => .invalid_state,
-        });
-        return null;
-    };
+    cancel_recovery.store(true, .release);
 }
 
 fn handleKctl(uart: *Uart21, mem: *lib.Memory) !?u32 {
+    defer cancel_recovery.store(false, .release);
+
     while (true) {
-        const hdr_raw = try uart.recv(@sizeOf(bp.Header));
-        const hdr: *const bp.Header = @ptrCast(@alignCast(hdr_raw));
+        const hdr = try recovery.recvHeader(uart);
 
         switch (hdr.id) {
             .probe => {
-                const spec = hdr.payload.probe;
-                const next = allocSlot(mem, uart, spec) orelse return null;
-                const prev = mem.find(@fromBackingInt(spec.slot), 0);
-
-                uart.send(std.mem.asBytes(&bp.Header{
-                    .id = .info,
-                    .payload = .{ .info = .{
-                        .next_addr = @intFromPtr(next.data.ptr),
-                        .prev_addr = if (prev) |p| @intFromPtr(p.data.ptr) else 0,
-                        .prev_size = if (prev) |p| p.footer.length else 0,
-                        .prev_chksum = if (prev) |p| p.footer.chksum else 0,
-                    } },
-                }));
+                recovery.probe(uart, mem, hdr.payload.probe);
                 return null;
             },
 
             .flash => {
-                const spec = hdr.payload.flash;
-                var target_slot = allocSlot(mem, uart, spec) orelse return null;
-                sendStatus(uart, .ok);
-
-                const nvm: lib.Nvm = .{
-                    .min_addr = @intFromPtr(mem.mem.ptr),
-                    .max_addr = @intFromPtr(mem.mem.ptr) + mem.mem.len,
-                };
-
-                var size: usize = spec.size;
-                var offset: usize = 0;
-                var retries: u8 = bp.MAX_RETRIES;
-                const flashed = while (size != 0) {
-                    const raw = try uart.recv(@min(size, bp.CHUNK_SIZE) + 4);
-                    const chunk = raw[0 .. raw.len - 4];
-                    const crc = std.mem.readInt(u32, raw[raw.len - 4 ..][0..4], .little);
-
-                    if (crc != std.hash.Crc32.hash(chunk)) {
-                        sendStatus(uart, .bad_crc);
-                        if (retries == 0) break false;
-                        retries -= 1;
-                        continue;
-                    }
-
-                    nvm.write(@intFromPtr(target_slot.data.ptr) + offset, chunk) catch {
-                        sendStatus(uart, .invalid_state);
-                        break false;
-                    };
-
-                    if (std.hash.Crc32.hash(target_slot.data[offset .. offset + chunk.len]) != crc) {
-                        sendStatus(uart, .bad_crc);
-                        if (retries == 0) break false;
-                        retries -= 1;
-                        continue;
-                    }
-
-                    offset += chunk.len;
-                    size -= chunk.len;
-                    retries = bp.MAX_RETRIES;
-
-                    if (size == 0) {
-                        target_slot.commitWith(nvm) catch {
-                            sendStatus(uart, .invalid_state);
-                            break false;
-                        };
-                    }
-
-                    sendStatus(uart, .ok);
-                } else true;
-
-                if (!flashed) return null;
+                if (!try recovery.flash(uart, mem, hdr.payload.flash)) return null;
             },
 
             .cancel => {
-                sendStatus(uart, .ok);
+                recovery.sendStatus(uart, .ok);
                 return null;
             },
 
             .boot => {
                 if (mem.find(.code, 0)) |found| {
-                    sendStatus(uart, .ok);
+                    recovery.sendStatus(uart, .ok);
                     return @intFromPtr(found.data.ptr);
                 }
-                sendStatus(uart, .invalid_state);
+                recovery.sendStatus(uart, .invalid_state);
             },
 
             else => {
-                sendStatus(uart, .bad_cmd);
+                recovery.sendStatus(uart, .bad_cmd);
                 return null;
             },
         }

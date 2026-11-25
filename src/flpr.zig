@@ -25,10 +25,12 @@ pub export fn _start() linksection(".init") callconv(.naked) noreturn {
 export fn entry() noreturn {
     lib.startup.initMemory();
 
-    asm volatile (
-        \\csrw mtvt, %[vt]
-        \\csrw mtvec, %[trap]
-        \\csrsi mstatus, 0x8
+    const mtvt = "0x307";
+
+    asm volatile ("csrw " ++ mtvt ++ ", %[vt]" ++
+            \\
+            \\csrw mtvec, %[trap]
+            \\csrsi mstatus, 0x8
         :
         : [vt] "r" (&vector_table),
           [trap] "r" (@intFromPtr(&trapHandler) | 0x3),
