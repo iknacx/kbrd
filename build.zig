@@ -139,7 +139,8 @@ pub fn build(b: *std.Build) void {
         const cm33 = coreImports(b, genpac, t, .cm33);
         const flpr = coreImports(b, genpac, t, .flpr);
 
-        addFirmware(b, .{ .name = "boot", .target = t, .optimize = fw_optimize, .imports = &cm33, .relocs = false });
+        addFirmware(b, .{ .name = "stub", .target = t, .optimize = .small, .imports = &cm33, .relocs = false });
+        addFirmware(b, .{ .name = "boot", .target = t, .optimize = fw_optimize, .imports = &cm33 });
         addFirmware(b, .{ .name = "kbrd", .target = t, .optimize = fw_optimize, .imports = &cm33 });
         addFirmware(b, .{ .name = "flpr", .target = t, .optimize = fw_optimize, .core = .flpr, .imports = &flpr });
     }

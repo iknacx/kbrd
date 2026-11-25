@@ -239,7 +239,12 @@ pub fn gpiote30Handler() callconv(pac.interrupt) void {
     @atomicStore(bool, &reset_acc, true, .release);
 }
 
-pub fn panic(_: []const u8, _: ?*@import("std").builtin.StackTrace, _: ?usize) noreturn {
+pub fn panic(msg: []const u8, _: ?*@import("std").builtin.StackTrace, _: ?usize) noreturn {
+    asm volatile ("bkpt #0"
+        :
+        : [ptr] "{r0}" (msg.ptr),
+          [len] "{r1}" (msg.len),
+        : .{ .memory = true });
     while (true) {
         asm volatile ("wfe");
     }

@@ -43,11 +43,13 @@ pub fn main(init: std.process.Init) !void {
 
     if (std.mem.eql(u8, cmd, "flash")) {
         const device = args.next() orelse return usage();
+        const slot_name = args.next() orelse return usage();
+        const kind = parseSlotKind(slot_name) catch return usage();
         const bin_path = args.next() orelse return usage();
         var opts: FlashOpts = .{};
 
         while (args.next()) |arg| {
-            if (std.mem.eql(u8, arg, "--boot") or std.mem.eql(u8, arg, "boot")) {
+            if (std.mem.eql(u8, arg, "--boot")) {
                 opts.boot = true;
             } else if (std.mem.eql(u8, arg, "--force") or std.mem.eql(u8, arg, "-f")) {
                 opts.force = true;
@@ -56,18 +58,28 @@ pub fn main(init: std.process.Init) !void {
             }
         }
 
-        try flashSerial(init.io, init.gpa, device, bin_path, opts);
+        try flashSerial(init.io, init.gpa, device, kind, bin_path, opts);
         return;
     }
 
     return usage();
 }
 
+fn parseSlotKind(name: []const u8) !Memory.Slot.Kind {
+    if (std.mem.eql(u8, name, "boot")) return .boot;
+    if (std.mem.eql(u8, name, "code") or std.mem.eql(u8, name, "kbrd")) return .code;
+    if (std.mem.eql(u8, name, "flpr")) return .flpr;
+    if (std.mem.eql(u8, name, "data")) return .data;
+    if (std.mem.eql(u8, name, "call")) return .call;
+    return error.InvalidArgs;
+}
+
 fn usage() error{InvalidArgs} {
     std.log.err(
         \\usage:
         \\  kctl patch <elf> <slot_addr> <out.bin>
-        \\  kctl flash <device> <elf> [--boot] [--force]
+        \\  kctl flash <device> <slot> <file> [--boot] [--force]
+        \\    slots: boot, code (kbrd), flpr, data, call
         \\  kctl boot <device>
     , .{});
     return error.InvalidArgs;
@@ -153,18 +165,30 @@ fn bootSerial(io: std.Io, device: []const u8) !void {
     std.log.info("Booting...", .{});
 }
 
-fn flashSerial(io: std.Io, allocator: std.mem.Allocator, device: []const u8, path: []const u8, opts: FlashOpts) !void {
+fn expectedArch(kind: Memory.Slot.Kind) ?patcher.Arch {
+    return switch (kind) {
+        .boot, .code => .arm,
+        .flpr => .rv32,
+        .data, .call => null,
+        _ => null,
+    };
+}
+
+fn flashSerial(io: std.Io, allocator: std.mem.Allocator, device: []const u8, kind: Memory.Slot.Kind, path: []const u8, opts: FlashOpts) !void {
     const raw = try std.Io.Dir.cwd().readFileAlloc(io, path, allocator, .unlimited);
     defer allocator.free(raw);
 
-    const arch = try patcher.elfArch(raw);
-
-    const kind: Memory.Slot.Kind = switch (arch) {
-        .arm => .code,
-        .rv32 => .flpr,
+    const payload_len: u32 = if (expectedArch(kind)) |want| blk: {
+        const arch = try patcher.elfArch(raw);
+        if (arch != want) {
+            std.log.err("slot {t} expects {t} ELF, got {t}", .{ kind, want, arch });
+            return error.ArchMismatch;
+        }
+        break :blk try patcher.flatSize(raw);
+    } else blk: {
+        if (raw.len == 0) return error.EmptyPayload;
+        break :blk std.math.cast(u32, raw.len) orelse return error.PayloadTooLarge;
     };
-
-    const payload_len = try patcher.flatSize(raw);
 
     const serial = try openSerial(io, device);
     defer serial.close(io);
@@ -178,7 +202,7 @@ fn flashSerial(io: std.Io, allocator: std.mem.Allocator, device: []const u8, pat
     const writer = &__w.interface;
 
     const spec: bp.SlotSpec = .{
-        .size = @intCast(payload_len),
+        .size = payload_len,
         .slot = @backingInt(kind),
     };
 
@@ -199,10 +223,13 @@ fn flashSerial(io: std.Io, allocator: std.mem.Allocator, device: []const u8, pat
     };
 
     if (!opts.force and info.prev_addr != 0 and info.prev_size == payload_len) {
-        const prev_patched = try patcher.patchElf(allocator, raw, info.prev_addr);
-        defer allocator.free(prev_patched);
+        const prev_bytes = if (expectedArch(kind) != null)
+            try patcher.patchElf(allocator, raw, info.prev_addr)
+        else
+            raw;
+        defer if (expectedArch(kind) != null) allocator.free(prev_bytes);
 
-        if (std.hash.Crc32.hash(prev_patched) == info.prev_chksum) {
+        if (std.hash.Crc32.hash(prev_bytes) == info.prev_chksum) {
             std.log.info("Slot({t}) @ 0x{x} already up to date ({d} bytes), skipping flash", .{
                 kind, info.prev_addr, payload_len,
             });
@@ -215,8 +242,11 @@ fn flashSerial(io: std.Io, allocator: std.mem.Allocator, device: []const u8, pat
         }
     }
 
-    const patched = try patcher.patchElf(allocator, raw, info.next_addr);
-    defer allocator.free(patched);
+    const patched = if (expectedArch(kind) != null)
+        try patcher.patchElf(allocator, raw, info.next_addr)
+    else
+        raw;
+    defer if (expectedArch(kind) != null) allocator.free(patched);
 
     std.log.info("Slot({t}) @ 0x{x}, flashing {d} bytes", .{ kind, info.next_addr, payload_len });
     if (!try confirm(io)) {

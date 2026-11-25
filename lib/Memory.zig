@@ -20,6 +20,7 @@ pub const Slot = struct {
         flpr = 0xF192, // flpr program (rv32)
         data = 0xDA7A, // key layer + misc data
         call = 0xCA11, // key actions callback
+        boot = 0xB007, // bootloader
         _, // prevent errors by corrupted slots
     };
 
@@ -233,10 +234,11 @@ pub fn alloc(self: Memory, kind: Slot.Kind, byte_len: u32) !Slot {
     const Region = struct { start: usize, end: usize };
 
     const protect = switch (kind) {
-        .code => [_]Slot.Kind{ .flpr, .data, .call },
-        .flpr => [_]Slot.Kind{ .code, .data, .call },
-        .data => [_]Slot.Kind{ .flpr, .code, .call },
-        .call => [_]Slot.Kind{ .flpr, .code, .data },
+        .code => [_]Slot.Kind{ .flpr, .data, .call, .boot },
+        .flpr => [_]Slot.Kind{ .code, .data, .call, .boot },
+        .data => [_]Slot.Kind{ .flpr, .code, .call, .boot },
+        .call => [_]Slot.Kind{ .flpr, .code, .data, .boot },
+        .boot => [_]Slot.Kind{ .flpr, .code, .data, .call },
         else => return error.InvalidFooter,
     };
 

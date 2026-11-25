@@ -15,13 +15,10 @@ const Uart21 = lib.uart.Uart(pac.uarte21_s, .serial21);
 
 extern const __stack_start: anyopaque;
 
-extern const __code_end: u32;
-extern const __code_limit: u32;
-
 export const vector_table align(4) linksection(".vectors") = blk: {
     var vt = pac.VectorTable{
         .sp = &__stack_start,
-        .reset = &_start,
+        .reset = @ptrCast(&_start),
     };
 
     vt.setInterrupt(.timer00, &timerHandle);
@@ -30,55 +27,21 @@ export const vector_table align(4) linksection(".vectors") = blk: {
     break :blk vt;
 };
 
-/// prevent AP-LOCK so I can debug without ERASEALL (wasting RRAM endurance)
-fn enableDebugPort() void {
-    const domain = &pac.tampc_s.protect.domain;
-    { // enable invasive debug
-        const ctrl = &domain.dbgen.ctrl;
-        ctrl.write(.{
-            .key = .key,
-            .writeprotection = .clear,
-        });
-
-        ctrl.write(.{
-            .key = .key,
-            .value = .high,
-        });
-    }
-
-    { // enable secure invasive debug
-        const ctrl = &domain.spiden.ctrl;
-        ctrl.write(.{
-            .key = .key,
-            .writeprotection = .clear,
-        });
-
-        ctrl.write(.{
-            .key = .key,
-            .value = .high,
-        });
-    }
-}
-
 var led_on = true;
 var rx_buf: [bp.CHUNK_SIZE + 4]u8 align(4) = undefined;
 var button_pressed: std.atomic.Value(bool) = .init(false);
 
-pub export fn _start() noreturn {
-    enableDebugPort();
-
+pub export fn _start(start: u32, limit: u32) callconv(pac.interrupt) noreturn {
     lib.startup.initMemory();
     lib.startup.initHFXO();
 
     asm volatile ("cpsie i" ::: .{ .memory = true });
 
-    main() catch {};
-    while (true) asm volatile ("wfe");
+    main(start, limit) catch |err| @panic(@errorName(err));
+    @panic("main exited");
 }
 
-pub fn main() !void {
-    const start = @intFromPtr(&__code_end);
-    const limit = @intFromPtr(&__code_limit);
+pub fn main(start: u32, limit: u32) !void {
     var mem = lib.Memory.init(start, limit - start);
 
     const p0 = pac.p0_s;
@@ -191,6 +154,8 @@ pub fn main() !void {
 
     // disable all interrupts
     asm volatile ("cpsid i" ::: .{ .memory = true });
+
+    pac.power_s.gpregret[1].write(.{ .gpregret = 0xA0 });
 
     lib.Nvm.invalidateCache();
 
@@ -359,8 +324,14 @@ fn handleKctl(uart: *Uart21, mem: *lib.Memory) !?u32 {
     }
 }
 
-pub fn panic(_: []const u8, _: ?*@import("std").builtin.StackTrace, _: ?usize) noreturn {
-    while (true) {
-        asm volatile ("wfe");
-    }
+pub noinline fn panic(msg: []const u8, _: ?*@import("std").builtin.StackTrace, _: ?usize) noreturn {
+    asm volatile ("cpsid i"
+        :
+        : [ptr] "{r0}" (msg.ptr),
+          [len] "{r1}" (msg.len),
+        : .{ .memory = true });
+    pac.power_s.gpregret[0].write(.{ .gpregret = 0xFA });
+    @as(*volatile u32, @ptrFromInt(0xE000ED0C)).* = 0x05FA0004;
+    asm volatile ("dsb" ::: .{ .memory = true });
+    while (true) {}
 }

@@ -33,13 +33,11 @@ pub fn emitInterrupts(w: *std.Io.Writer, interrupts: []const parser.Interrupt) !
         \\pub const InterruptHandler = *const fn () callconv(interrupt) void;
         \\
         \\fn unhandledException() callconv(interrupt) noreturn {{
-        \\    asm volatile ("bkpt #0" ::: .{{ .memory = true }});
-        \\    while (true) asm volatile ("wfi" ::: .{{ .memory = true }});
+        \\    @panic("unhandled exception");
         \\}}
         \\
         \\fn unhandledInterrupt() callconv(interrupt) void {{
-        \\    asm volatile ("bkpt #0" ::: .{{ .memory = true }});
-        \\    while (true) asm volatile ("wfi" ::: .{{ .memory = true }});
+        \\    @panic("unhandled interrupt");
         \\}}
         \\
         \\pub const VectorTable = extern struct {{

@@ -45,3 +45,14 @@ pub fn main() !void {
         pac.vpr00_s.cpurun.write(.{ .en = .running });
     }
 }
+
+pub fn panic(msg: []const u8, _: ?*@import("std").builtin.StackTrace, _: ?usize) noreturn {
+    asm volatile ("bkpt #0"
+        :
+        : [ptr] "{r0}" (msg.ptr),
+          [len] "{r1}" (msg.len),
+        : .{ .memory = true });
+    while (true) {
+        asm volatile ("wfe");
+    }
+}
