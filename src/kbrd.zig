@@ -2,7 +2,7 @@ const std = @import("std");
 const pac = @import("pac");
 const lib = @import("lib");
 const bp = @import("boot/protocol.zig");
-const digital = @import("kbrd/scan/digital.zig");
+const analog = @import("kbrd/scan/analog.zig");
 
 const Uart21 = lib.uart.Uart(pac.uarte21_s, .serial21);
 
@@ -14,11 +14,29 @@ export const vector_table align(4) linksection(".vectors") = blk: {
         .reset = @ptrCast(&_start),
     };
 
-    vt.setInterrupt(.timer20, &digital.timerIRQ);
+    vt.setInterrupt(.saadc, &analog.saadcIRQ);
+    vt.setInterrupt(.gpiote30_0, &buttonIRQ);
     vt.setInterrupt(.serial21, &Uart21.interrupt);
 
     break :blk vt;
 };
+
+const PRESS_THRESHOLD: i16 = 2000;
+var reset_mask: std.atomic.Value(bool) = .init(false);
+
+fn initButton() void {
+    pac.p0_s.pin_cnf[0].write(.{ .dir = .input, .pull = .pullup, .input = .connect });
+    const gpiote = pac.gpiote30_s;
+    gpiote.config[0].write(.{ .mode = .event, .port = 0, .psel = 0, .polarity = .hi_to_lo });
+    gpiote.events_in[0].write(.{ .events_in = .not_generated });
+    pac.Interrupt.enable(.gpiote30_0);
+    gpiote.intenset0.write(.{ .in0 = .set });
+}
+
+fn buttonIRQ() callconv(pac.interrupt) void {
+    pac.gpiote30_s.events_in[0].write(.{ .events_in = .not_generated });
+    reset_mask.store(true, .release);
+}
 
 pub export fn _start(start: u32, limit: u32) callconv(pac.interrupt) noreturn {
     lib.startup.initMemory();
@@ -50,40 +68,89 @@ pub fn main(start: u32, limit: u32) !void {
     });
 
     uart.bind();
-    digital.init();
+    initButton();
+    analog.init(.{});
 
     uart.send("Hello world, from kbrd!\r\n");
 
-    var prev: u32 = 0;
-    var msg_buf: [32]u8 = undefined;
+    var frames: u32 = 0;
+    var seen_mask: u32 = 0;
+    var msg_buf: [192]u8 = undefined;
     while (true) {
-        const cur = blk: {
+        var cleared = false;
+        const samples = blk: {
             asm volatile ("cpsid i" ::: .{ .memory = true });
             defer asm volatile ("cpsie i\nisb" ::: .{ .memory = true });
-            if (digital.poll()) |m| break :blk m;
+            if (reset_mask.swap(false, .acq_rel)) {
+                cleared = true;
+                break :blk analog.poll();
+            }
+            if (analog.poll()) |buf| break :blk buf;
 
             asm volatile ("wfi" ::: .{ .memory = true });
             break :blk null;
-        } orelse continue;
+        };
 
-        const diff = cur ^ prev;
-        if (diff == 0) continue;
+        if (cleared) {
+            seen_mask = 0;
+            uart.send("mask cleared\r\n");
+        }
+        const s = samples orelse continue;
 
-        for (0..digital.rows.len) |r| {
-            for (0..digital.cols.len) |c| {
-                const bit = @as(u32, 1) << @intCast(r * digital.cols.len + c);
-                if ((diff & bit) != 0) {
-                    const msg = std.fmt.bufPrint(
-                        &msg_buf,
-                        "r{d} c{d} {s}\r\n",
-                        .{ r, c, if ((cur & bit) != 0) "down" else "up" },
-                    ) catch continue;
-                    uart.send(msg);
+        var live_mask: u32 = 0;
+        for (0..analog.rows_count) |m| {
+            for (0..analog.cols_count) |c| {
+                if (s[c * analog.rows_count + m] > PRESS_THRESHOLD) {
+                    live_mask |= @as(u32, 1) << @intCast(m * analog.cols_count + c);
                 }
             }
         }
-        prev = cur;
+        seen_mask |= live_mask;
+
+        frames +%= 1;
+        if (frames % 2_000 != 0) continue;
+
+        for (0..analog.rows_count) |m| {
+            var pos: usize = 0;
+            const head = std.fmt.bufPrint(msg_buf[pos..], "m{d}:", .{m}) catch continue;
+            pos += head.len;
+            for (0..analog.cols_count) |c| {
+                const val = std.fmt.bufPrint(msg_buf[pos..], " {d: >4}", .{s[c * analog.rows_count + m]}) catch break;
+                pos += val.len;
+            }
+            if (pos + 2 <= msg_buf.len) {
+                msg_buf[pos] = '\r';
+                msg_buf[pos + 1] = '\n';
+                pos += 2;
+            }
+            uart.send(msg_buf[0..pos]);
+        }
+
+        var pos: usize = 0;
+        if (std.fmt.bufPrint(msg_buf[pos..], "live:", .{})) |h| pos += h.len else |_| {}
+        pos += formatMask(msg_buf[pos..], live_mask);
+        if (std.fmt.bufPrint(msg_buf[pos..], " | seen:", .{})) |h| pos += h.len else |_| {}
+        pos += formatMask(msg_buf[pos..], seen_mask);
+        const t = analog.dbg_end_ticks;
+        if (std.fmt.bufPrint(msg_buf[pos..], " | t={d}.{d}us\r\n", .{ t / 16, (t % 16) * 10 / 16 })) |h| pos += h.len else |_| {}
+        uart.send(msg_buf[0..pos]);
     }
+}
+
+fn formatMask(buf: []u8, mask: u32) usize {
+    var pos: usize = 0;
+    for (0..analog.rows_count) |m| {
+        if (pos >= buf.len) break;
+        buf[pos] = ' ';
+        pos += 1;
+        for (0..analog.cols_count) |c| {
+            if (pos >= buf.len) break;
+            const bit = @as(u32, 1) << @intCast(m * analog.cols_count + c);
+            buf[pos] = if ((mask & bit) != 0) '1' else '0';
+            pos += 1;
+        }
+    }
+    return pos;
 }
 
 pub noinline fn panic(msg: []const u8, _: ?*@import("std").builtin.StackTrace, _: ?usize) noreturn {
